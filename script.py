@@ -516,13 +516,7 @@ ISSUES_DISABLE = """  issues:
 MANAGED_MARKER = "# managed-by: veracode-scan-scoping"
 LEGACY_MANAGED_PREFIX = "# Detection:"
 
-# Runner labels are written verbatim into YAML. Restrict them to what
-# GitHub runner labels and a YAML flow list can contain, so a --windows-runner
-# value can never inject extra configuration. A flow list needs at least one
-# label and no empty elements ("[ ]", "[a,]" would write an unusable runs_on).
 _RUNNER_LABEL = r"[A-Za-z0-9_.\-]+"
-RUNNER_LABEL_RE = re.compile(
-    rf"^(\[ *{_RUNNER_LABEL} *(?:, *{_RUNNER_LABEL} *)*\]|{_RUNNER_LABEL})\Z")
 
 
 def yaml_body(text: str) -> str:
@@ -2424,12 +2418,1001 @@ def ambiguous_root_yaml(info: RepoInfo, mx: Matrices) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# Runner safety: central config, repo runs_on, discovery and precedence
+# ---------------------------------------------------------------------------
+
+GROUP_FORM_SUPPORTED = False
+RUNNER_CACHE_TTL_SECONDS = 24 * 3600
+BUILD_SCAN_KEYS = ("veracode_static_scan", "veracode_sca_scan")
+
+_HOSTED_RE = re.compile(
+    r"^(?:ubuntu-latest|ubuntu-slim|ubuntu-\d{2}\.\d{2}(?:-arm)?"
+    r"|windows-latest|windows-20\d{2}(?:-vs20\d{2})?|windows-11(?:-vs20\d{2})?-arm"
+    r"|macos-latest(?:-large|-xlarge)?|macos-\d{2}(?:-intel|-large|-xlarge)?)\Z")
+_GROUP_NAME_RE = re.compile(r"^[A-Za-z0-9_.\- ]{1,100}\Z")
+_LABEL_ONLY_RE = re.compile(rf"^{_RUNNER_LABEL}\Z")
+
+
+class YamlSubsetError(ValueError):
+    pass
+
+
+_BLOCK_SCALAR = object()
+_KEY_RE = re.compile(
+    r"""^(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)'|([^\s'"\[\]{},#&*!|>%@`-][^#]*?|-[^\s#][^#]*?))"""
+    r"""\s*:(?:\s+(.*)|$)""")
+
+
+def _strip_comment(s: str) -> str:
+    out = []
+    quote = None
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if quote:
+            if quote == '"' and c == "\\":
+                out.append(s[i:i + 2])
+                i += 2
+                continue
+            if c == quote:
+                if quote == "'" and s[i + 1:i + 2] == "'":
+                    out.append("''")
+                    i += 2
+                    continue
+                quote = None
+        elif c in "'\"" and (i == 0 or s[i - 1] in " \t[{,:"):
+            quote = c
+        elif c == "#" and (i == 0 or s[i - 1] in " \t"):
+            break
+        out.append(c)
+        i += 1
+    if quote:
+        raise YamlSubsetError("unterminated quoted string")
+    return "".join(out).rstrip()
+
+
+def _yaml_lines(text: str) -> list:
+    lines = []
+    started = False
+    for n, line in enumerate(text.replace("\r\n", "\n").replace("\r", "\n")
+                             .lstrip(chr(0xFEFF)).split("\n"), 1):
+        if not line.strip():
+            continue
+        body = line.lstrip(" ")
+        if body.startswith("\t"):
+            raise YamlSubsetError(f"line {n}: tab indentation")
+        if body.startswith("#"):
+            continue
+        if line.startswith("---") and (len(line) == 3 or line[3] in " \t"):
+            rest = line[3:].strip()
+            if started or (rest and not rest.startswith("#")):
+                raise YamlSubsetError(f"line {n}: multiple documents")
+            continue
+        if line.rstrip() == "..." or line.startswith("%"):
+            raise YamlSubsetError(f"line {n}: document marker or directive")
+        started = True
+        lines.append([n, len(line) - len(body), body])
+    return lines
+
+
+def _unquote(s: str, n: int) -> str:
+    if s.startswith('"'):
+        try:
+            return json.loads(s)
+        except ValueError:
+            raise YamlSubsetError(f"line {n}: unsupported double-quoted string") from None
+    return s[1:-1].replace("''", "'")
+
+
+def _flow_value(s: str, i: int, n: int, stop: str):
+    while i < len(s) and s[i] == " ":
+        i += 1
+    if i >= len(s):
+        raise YamlSubsetError(f"line {n}: unterminated flow collection")
+    c = s[i]
+    if c in "&*!":
+        raise YamlSubsetError(f"line {n}: anchors, aliases and tags are not supported")
+    if c == "[":
+        items = []
+        i += 1
+        while True:
+            while i < len(s) and s[i] == " ":
+                i += 1
+            if i < len(s) and s[i] == "]":
+                return items, i + 1
+            v, i = _flow_value(s, i, n, ",]")
+            items.append(v)
+            while i < len(s) and s[i] == " ":
+                i += 1
+            if i < len(s) and s[i] == ",":
+                i += 1
+            elif i < len(s) and s[i] == "]":
+                return items, i + 1
+            else:
+                raise YamlSubsetError(f"line {n}: bad flow list")
+    if c == "{":
+        out = {}
+        i += 1
+        while True:
+            while i < len(s) and s[i] == " ":
+                i += 1
+            if i < len(s) and s[i] == "}":
+                return out, i + 1
+            k, i = _flow_value(s, i, n, ":,}")
+            if not isinstance(k, str) or i >= len(s) or s[i] != ":":
+                raise YamlSubsetError(f"line {n}: bad flow mapping")
+            v, i = _flow_value(s, i + 1, n, ",}")
+            if k in out:
+                raise YamlSubsetError(f"line {n}: duplicate key {k!r}")
+            out[k] = v
+            while i < len(s) and s[i] == " ":
+                i += 1
+            if i < len(s) and s[i] == ",":
+                i += 1
+            elif i < len(s) and s[i] == "}":
+                return out, i + 1
+            else:
+                raise YamlSubsetError(f"line {n}: bad flow mapping")
+    if c in "'\"":
+        j = i + 1
+        while j < len(s):
+            if c == '"' and s[j] == "\\":
+                j += 2
+                continue
+            if s[j] == c:
+                if c == "'" and s[j + 1:j + 2] == "'":
+                    j += 2
+                    continue
+                break
+            j += 1
+        if j >= len(s):
+            raise YamlSubsetError(f"line {n}: unterminated quoted string")
+        return _unquote(s[i:j + 1], n), j + 1
+    j = i
+    while j < len(s) and s[j] not in stop and s[j] not in "[]{}":
+        if s[j] == ":" and ":" not in stop and s[j + 1:j + 2] in (" ", ""):
+            break
+        j += 1
+    v = s[i:j].strip()
+    if not v:
+        raise YamlSubsetError(f"line {n}: empty flow value")
+    return v, j
+
+
+def _scalar_or_flow(s: str, n: int):
+    if s[0] in "&*!":
+        raise YamlSubsetError(f"line {n}: anchors, aliases and tags are not supported")
+    if s[0] in "[{":
+        v, i = _flow_value(s, 0, n, "")
+        if s[i:].strip():
+            raise YamlSubsetError(f"line {n}: text after a flow collection")
+        return v
+    if s[0] in "'\"":
+        v, i = _flow_value(s, 0, n, "")
+        if s[i:].strip():
+            raise YamlSubsetError(f"line {n}: text after a quoted string")
+        return v
+    if s[0] in "@`%":
+        raise YamlSubsetError(f"line {n}: reserved indicator")
+    return s.strip()
+
+
+class _YamlSubset:
+    def __init__(self, lines: list):
+        self.lines = lines
+        self.i = 0
+
+    def parse(self):
+        if not self.lines:
+            return {}
+        node = self._block(self.lines[0][1])
+        if self.i < len(self.lines):
+            raise YamlSubsetError(f"line {self.lines[self.i][0]}: unexpected indentation")
+        return node
+
+    @staticmethod
+    def _is_item(s: str) -> bool:
+        return s == "-" or s.startswith("- ")
+
+    def _block(self, ind: int):
+        if self._is_item(self.lines[self.i][2]):
+            return self._seq(ind)
+        return self._map(ind)
+
+    def _key(self, n: int, s: str):
+        if s.startswith("? "):
+            raise YamlSubsetError(f"line {n}: complex keys are not supported")
+        m = _KEY_RE.match(s)
+        if not m:
+            raise YamlSubsetError(f"line {n}: expected 'key: value'")
+        if m.group(1) is not None:
+            key = _unquote('"' + m.group(1) + '"', n)
+        elif m.group(2) is not None:
+            key = m.group(2).replace("''", "'")
+        else:
+            key = m.group(3).strip()
+        return key, m.group(4) or ""
+
+    def _map(self, ind: int) -> dict:
+        out: dict = {}
+        while self.i < len(self.lines):
+            n, li, s = self.lines[self.i]
+            if li < ind:
+                break
+            if li > ind:
+                raise YamlSubsetError(f"line {n}: unexpected indentation")
+            if self._is_item(s):
+                break
+            key, rest = self._key(n, s)
+            if key in out:
+                raise YamlSubsetError(f"line {n}: duplicate key {key!r}")
+            self.i += 1
+            out[key] = self._value(n, ind, rest)
+        return out
+
+    def _seq(self, ind: int) -> list:
+        out = []
+        while self.i < len(self.lines):
+            n, li, s = self.lines[self.i]
+            if li < ind:
+                break
+            if li > ind:
+                raise YamlSubsetError(f"line {n}: unexpected indentation")
+            if not self._is_item(s):
+                break
+            self.i += 1
+            rest = s[1:].lstrip(" ")
+            col = li + len(s) - len(rest)
+            rest = _strip_comment(rest)
+            if not rest:
+                nxt = self.lines[self.i] if self.i < len(self.lines) else None
+                out.append(self._block(nxt[1]) if nxt and nxt[1] > ind else None)
+            elif _KEY_RE.match(rest) and rest[0] not in "[{'\"":
+                self.lines.insert(self.i, [n, col, rest])
+                out.append(self._map(col))
+            else:
+                out.append(_scalar_or_flow(rest, n))
+                if self.i < len(self.lines) and self.lines[self.i][1] > ind:
+                    raise YamlSubsetError(f"line {n}: multi-line scalar")
+        return out
+
+    def _value(self, n: int, ind: int, rest: str):
+        rest = _strip_comment(rest)
+        if not rest:
+            if self.i < len(self.lines):
+                _, li, s = self.lines[self.i]
+                if li > ind:
+                    return self._block(li)
+                if li == ind and self._is_item(s):
+                    return self._seq(ind)
+            return None
+        if rest[0] in "|>":
+            if not re.fullmatch(r"[|>](?:[1-9]?[+-]?|[+-]?[1-9]?)", rest):
+                raise YamlSubsetError(f"line {n}: bad block scalar header")
+            while self.i < len(self.lines) and self.lines[self.i][1] > ind:
+                self.i += 1
+            return _BLOCK_SCALAR
+        v = _scalar_or_flow(rest, n)
+        if self.i < len(self.lines) and self.lines[self.i][1] > ind:
+            raise YamlSubsetError(f"line {n}: multi-line scalar")
+        return v
+
+
+def parse_yaml_subset(text: str):
+    return _YamlSubset(_yaml_lines(text)).parse()
+
+
+def _runner_value(v, where: str):
+    if isinstance(v, str):
+        v = v.strip()
+        if v in ("", "~", "null", "Null", "NULL"):
+            return None
+        return v
+    if v is None:
+        return None
+    if isinstance(v, list) and v and all(isinstance(x, str) and x.strip() for x in v):
+        return [x.strip() for x in v]
+    if isinstance(v, dict) and set(v) <= {"group", "labels"} and isinstance(v.get("group"), str):
+        labels = v.get("labels")
+        if labels is None:
+            return {"group": v["group"].strip()}
+        if isinstance(labels, str):
+            labels = [labels]
+        if isinstance(labels, list) and labels and all(isinstance(x, str) for x in labels):
+            return {"group": v["group"].strip(), "labels": [x.strip() for x in labels]}
+    raise YamlSubsetError(f"{where}: unsupported runs_on value")
+
+
+def extract_runner_config(text: str) -> dict:
+    out = {"error": None, "default": None, "build": {}, "custom_workflow": None,
+           "has_runs_on": bool(re.search(r"runs[_-]on", text or "")),
+           "blocks": [], "extra_runner_keys": False}
+    try:
+        doc = parse_yaml_subset(text or "")
+        if doc is None:
+            doc = {}
+        if not isinstance(doc, dict):
+            raise YamlSubsetError("top level is not a mapping")
+        out["blocks"] = [k for k in ("default", "actions") if k in doc]
+        d = doc.get("default")
+        if isinstance(d, dict):
+            if "runs_on" in d:
+                out["default"] = _runner_value(d["runs_on"], "default.runs_on")
+            if set(d) - {"runs_on"}:
+                out["extra_runner_keys"] = True
+        elif d is not None:
+            raise YamlSubsetError("'default' is not a mapping")
+        acts = doc.get("actions")
+        if isinstance(acts, dict):
+            for scan, cfg in acts.items():
+                build = cfg.get("build") if isinstance(cfg, dict) else None
+                if isinstance(build, dict) and "runs_on" in build:
+                    out["build"][scan] = _runner_value(build["runs_on"],
+                                                       f"actions.{scan}.build.runs_on")
+                if scan not in BUILD_SCAN_KEYS or not isinstance(cfg, dict) or \
+                        set(cfg) - {"build"} or not isinstance(build, dict) or \
+                        set(build) - {"runs_on"}:
+                    out["extra_runner_keys"] = True
+        elif acts is not None:
+            raise YamlSubsetError("'actions' is not a mapping")
+        sast = doc.get("veracode_static_scan")
+        if isinstance(sast, dict):
+            cw = sast.get("use_custom_workflow")
+            if cw is _BLOCK_SCALAR or (cw is not None and not isinstance(cw, str)):
+                raise YamlSubsetError("unsupported use_custom_workflow value")
+            if isinstance(cw, str) and cw.strip() and \
+                    cw.strip().lower() not in ("~", "null", "false"):
+                out["custom_workflow"] = cw.strip()
+    except YamlSubsetError as e:
+        out["error"] = str(e)
+    return out
+
+
+UNACCEPTED_FORM_NOTE = ("runs_on uses a YAML list or group mapping, which the Workflow App "
+                        "rejects (no scan starts); change it by hand to a comma-separated "
+                        "string such as 'self-hosted, windows'")
+
+
+def unaccepted_runner_form(cfg: dict | None) -> bool:
+    if not cfg:
+        return False
+    values = [cfg.get("default")] + list(cfg.get("build", {}).values())
+    return any(isinstance(v, (list, dict)) for v in values)
+
+
+def runner_set(cfg: dict | None) -> bool:
+    return bool(cfg and (cfg.get("default") is not None
+                         or any(v is not None for v in cfg.get("build", {}).values())))
+
+
+def runner_text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return sanitize(value)
+    return sanitize(json.dumps(value, separators=(",", ":")))
+
+
+def is_hosted_runner(value, ghes: bool = False) -> bool:
+    if ghes:
+        return False
+    if isinstance(value, str):
+        value = [x for x in value.split(",") if x.strip()]
+    if isinstance(value, list) and len(value) == 1 and isinstance(value[0], str):
+        return bool(_HOSTED_RE.match(value[0].strip().lower()))
+    return False
+
+
+def render_runner(value) -> str:
+    if isinstance(value, str):
+        labels = split_runner_labels(value)
+        if labels is None:
+            raise ValueError(f"unsafe runner label {value!r}")
+        return render_runner(labels)
+    if isinstance(value, list) and value and all(
+            isinstance(x, str) and _LABEL_ONLY_RE.match(x.strip()) for x in value):
+        if len(value) == 1:
+            return value[0].strip()
+        return "'" + ", ".join(x.strip() for x in value) + "'"
+    if isinstance(value, dict) and GROUP_FORM_SUPPORTED and set(value) <= {"group", "labels"} \
+            and isinstance(value.get("group"), str) and _GROUP_NAME_RE.match(value["group"]):
+        parts = ["group: " + json.dumps(value["group"])]
+        labels = value.get("labels")
+        if labels is not None:
+            if not (isinstance(labels, list) and labels and all(
+                    isinstance(x, str) and _LABEL_ONLY_RE.match(x) for x in labels)):
+                raise ValueError(f"unsafe runner group labels {labels!r}")
+            parts.append("labels: [" + ", ".join(labels) + "]")
+        return "{" + ", ".join(parts) + "}"
+    raise ValueError(f"unsupported runner value {value!r}")
+
+
+def split_runner_labels(value: str):
+    if not isinstance(value, str) or re.search(r"[\x00-\x1f\x7f]", value):
+        return None
+    v = value.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+        v = v[1:-1].strip()
+    if v.startswith("[") and v.endswith("]"):
+        v = v[1:-1]
+    parts = [x.strip() for x in v.split(",")]
+    if not parts or not all(_LABEL_ONLY_RE.match(x) for x in parts):
+        return None
+    return parts
+
+
+def runner_labels_of(value) -> set:
+    if isinstance(value, str):
+        return {x.strip().lower() for x in value.split(",") if x.strip()}
+    if isinstance(value, list):
+        return {x.strip().lower() for x in value if isinstance(x, str)}
+    if isinstance(value, dict):
+        return {x.strip().lower() for x in value.get("labels") or [] if isinstance(x, str)}
+    return set()
+
+
+_HEADER_RUNNER_RE = re.compile(r"^#\s*Runner=(.*?) \((?:build|all) scope\)")
+
+
+def tool_owned_runner(text: str, cfg: dict) -> bool:
+    if not runner_set(cfg) and not cfg.get("blocks"):
+        return True
+    if cfg.get("extra_runner_keys"):
+        return False
+    header = None
+    for line in text.replace("\r\n", "\n").split("\n"):
+        s = line.strip()
+        if not s:
+            continue
+        if not s.startswith("#"):
+            break
+        m = _HEADER_RUNNER_RE.match(s)
+        if m:
+            header = m.group(1).strip()
+    if not header:
+        return False
+    want = split_runner_labels(header)
+    if want is None:
+        return False
+    want_set = {x.lower() for x in want}
+    values = [cfg["default"]] + list(cfg["build"].values())
+    return all(v is None or (not isinstance(v, dict) and runner_labels_of(
+        v if isinstance(v, str) else ",".join(v)) == want_set) for v in values)
+
+
+def top_level_blocks(text: str, keys=("default", "actions")) -> str:
+    out: list[str] = []
+    take = False
+    for line in text.replace("\r\n", "\n").split("\n"):
+        if line and not line[0].isspace() and not line.startswith("#"):
+            m = re.match(r"^([^\s:#]+)\s*:", line)
+            take = bool(m and m.group(1) in keys)
+            if take:
+                out.append(line.rstrip())
+            continue
+        if take and (not line.strip() or line[0].isspace()):
+            out.append(line.rstrip())
+    while out and not out[-1].strip():
+        out.pop()
+    return "\n".join(out) + "\n" if out else ""
+
+
+def load_runner_map(path: str) -> dict:
+    with open(path, encoding="utf-8") as f:
+        raw = json.load(f)
+    if not isinstance(raw, dict):
+        raise ValueError("--runner-map must be a JSON object keyed by org")
+    out: dict = {}
+    for org, entry in raw.items():
+        if not isinstance(org, str) or not valid_login(org):
+            raise ValueError(f"--runner-map: invalid org {org!r}")
+        if not isinstance(entry, dict):
+            raise ValueError(f"--runner-map: entry for {org} must be an object")
+        extra = set(entry) - {"windows", "standard_hosted_disabled", "skip_runner"}
+        if extra:
+            raise ValueError(f"--runner-map: unknown key(s) for {org}: {sorted(extra)}")
+        for flag in ("standard_hosted_disabled", "skip_runner"):
+            if flag in entry and not isinstance(entry[flag], bool):
+                raise ValueError(f"--runner-map: {org}.{flag} must be true or false")
+        if "windows" in entry:
+            try:
+                render_runner(entry["windows"])
+            except ValueError as e:
+                raise ValueError(f"--runner-map: {org}.windows: {e}") from None
+        if org.lower() in out:
+            raise ValueError(f"--runner-map: duplicate org {org}")
+        out[org.lower()] = dict(entry)
+    return out
+
+
+@dataclass
+class OrgRunners:
+    org: str
+    central_repo: str
+    ghes: bool = False
+    central_state: str = "unknown"
+    central_error: str = ""
+    central_default: object = None
+    central_build: dict = field(default_factory=dict)
+    central_custom_workflow: str | None = None
+    central_private: bool | None = None
+    sca_build_supported: bool | None = None
+    windows_build_supported: bool | None = None
+    actions_org: str | None = None
+    actions_central: bool | None = None
+    runners_policy: dict | None = None
+    map_entry: dict = field(default_factory=dict)
+    permission_gaps: list = field(default_factory=list)
+    discovery: dict | None = None
+    discovered: object = None
+    discovery_reason: str = ""
+    cache_used: bool = False
+
+    @property
+    def central_custom(self) -> bool | None:
+        if self.central_state != "ok":
+            return None
+        if self.ghes:
+            return True
+        values = [self.central_default] + list(self.central_build.values())
+        return any(v is not None and not is_hosted_runner(v) for v in values)
+
+    def central_label_sets(self) -> list:
+        values = [self.central_default] + list(self.central_build.values())
+        return [v for v in values if v is not None and not is_hosted_runner(v, self.ghes)]
+
+    def summary(self) -> dict:
+        return {
+            "central_repo": self.central_repo,
+            "central_state": self.central_state,
+            "central_error": self.central_error,
+            "central_default_runner": runner_text(self.central_default),
+            "central_build_runners": {k: runner_text(v) for k, v in self.central_build.items()},
+            "central_custom": self.central_custom,
+            "central_runner_form_rejected": unaccepted_runner_form(
+                {"default": self.central_default, "build": self.central_build}),
+            "central_use_custom_workflow": self.central_custom_workflow,
+            "central_sca_build_runner_supported": self.sca_build_supported,
+            "central_windows_supported": self.windows_build_supported,
+            "actions_enabled_org": self.actions_org,
+            "actions_enabled_central": self.actions_central,
+            "runners_policy": self.runners_policy,
+            "runner_map": self.map_entry,
+            "permission_gaps": self.permission_gaps,
+            "discovered_windows_runner": runner_text(self.discovered),
+            "discovery_reason": self.discovery_reason,
+            "discovery_from_cache": self.cache_used,
+            "discovery": self.discovery,
+        }
+
+
+def _gh_get(gh: GhClient, path: str, org_runners: OrgRunners, what: str):
+    try:
+        return gh.json(["api", path])
+    except GhAuthError:
+        raise
+    except GhError as e:
+        err = e.stderr.lower()
+        status = re.search(r"\bhttp (\d{3})\b", err)
+        code = status.group(1) if status else "error"
+        org_runners.permission_gaps.append(f"{what}: HTTP {code}" if status else
+                                           f"{what}: {sanitize(e.stderr.strip())[:120]}")
+        log.warning("[%s] %s unavailable (%s); falling back to fail-safe runner "
+                    "behavior", org_runners.org, what, code)
+        return None
+    except ValueError:
+        org_runners.permission_gaps.append(f"{what}: unexpected response")
+        return None
+
+
+def _gh_pages(gh: GhClient, path: str, key: str, org_runners: OrgRunners, what: str):
+    items: list = []
+    sep = "&" if "?" in path else "?"
+    for page in range(1, 51):
+        data = _gh_get(gh, f"{path}{sep}per_page=100&page={page}", org_runners, what)
+        if not isinstance(data, dict):
+            return None if page == 1 else items
+        batch = data.get(key) or []
+        items += batch
+        total = data.get("total_count")
+        if len(batch) < 100 or (isinstance(total, int) and len(items) >= total):
+            break
+    return items
+
+
+def _contents_text(gh: GhClient, org: str, repo: str, path: str):
+    try:
+        data = gh.json(["api", f"repos/{org}/{repo}/contents/{quote(path)}"], ok_statuses=(404,))
+    except GhAuthError:
+        raise
+    except GhError as e:
+        return None, sanitize(e.stderr.strip())[:200] or "read failed"
+    except ValueError:
+        return None, "unexpected response"
+    if data is None:
+        return None, "not found"
+    text = _decode_blob(data)
+    return text, None if text is not None else "unreadable content"
+
+
+def gather_org_runners(gh: GhClient, org: str, central_repo: str, runner_map: dict,
+                       ghes: bool) -> OrgRunners:
+    o = OrgRunners(org=org, central_repo=central_repo, ghes=ghes,
+                   map_entry=dict(runner_map.get(org.lower(), {})))
+    meta = None
+    try:
+        meta = gh.json(["api", f"repos/{org}/{central_repo}"], ok_statuses=(404,))
+    except GhAuthError:
+        raise
+    except GhError as e:
+        o.central_state, o.central_error = "unreadable", sanitize(e.stderr.strip())[:200]
+    except ValueError:
+        o.central_state, o.central_error = "unreadable", "unexpected response"
+    if meta is None and o.central_state == "unknown":
+        o.central_state = "missing"
+        o.central_error = (f"central repo '{central_repo}' not found or not visible to "
+                           f"this identity")
+    if isinstance(meta, dict):
+        o.central_private = bool(meta.get("private")) or meta.get("visibility") in (
+            "private", "internal")
+        text, err = _contents_text(gh, org, central_repo, "veracode.yml")
+        if text is None:
+            o.central_state = "missing" if err == "not found" else "unreadable"
+            o.central_error = f"central veracode.yml: {err}"
+        else:
+            cfg = extract_runner_config(text)
+            if cfg["error"]:
+                o.central_state, o.central_error = "unparseable", cfg["error"]
+            else:
+                o.central_state = "ok"
+                o.central_default = cfg["default"]
+                o.central_build = {k: v for k, v in cfg["build"].items() if v is not None}
+                o.central_custom_workflow = cfg["custom_workflow"]
+        sca, _ = _contents_text(gh, org, central_repo, ".github/workflows/veracode-sca-scan.yml")
+        o.sca_build_supported = None if sca is None else "build_runs_on" in sca
+        build, _ = _contents_text(gh, org, central_repo,
+                                  ".github/workflows/veracode-default-build.yml")
+        o.windows_build_supported = None if build is None else bool(
+            re.search(r"runner_os\s*,\s*'Windows'|^\s*build-windows\s*:", build, re.M))
+        perm = _gh_get(gh, f"repos/{org}/{central_repo}/actions/permissions", o,
+                       "central repo Actions permissions")
+        if isinstance(perm, dict) and isinstance(perm.get("enabled"), bool):
+            o.actions_central = perm["enabled"]
+    operm = _gh_get(gh, f"orgs/{org}/actions/permissions", o, "org Actions permissions")
+    if isinstance(operm, dict):
+        o.actions_org = operm.get("enabled_repositories")
+        if o.actions_org == "none":
+            o.actions_central = False
+        elif o.actions_org == "selected" and isinstance(meta, dict):
+            sel = _gh_pages(gh, f"orgs/{org}/actions/permissions/repositories", "repositories",
+                            o, "org Actions selected repositories")
+            if sel is not None and not any(
+                    (r or {}).get("name", "").lower() == central_repo.lower() for r in sel):
+                o.actions_central = False
+    pol = _gh_get(gh, f"orgs/{org}/actions/permissions/self-hosted-runners", o,
+                  "org self-hosted runners policy")
+    if isinstance(pol, dict):
+        o.runners_policy = {k: pol[k] for k in list(pol)[:5] if not isinstance(pol[k], (dict, list))}
+    return o
+
+
+def _runner_brief(r: dict) -> dict:
+    return {"id": r.get("id"), "name": sanitize(str(r.get("name", "")))[:100],
+            "os": r.get("os"), "status": r.get("status"),
+            "labels": [{"name": sanitize(str((x or {}).get("name", "")))[:100],
+                        "type": (x or {}).get("type")} for x in r.get("labels") or []]}
+
+
+def discover_runner_pools(gh: GhClient, o: OrgRunners) -> dict:
+    org, central = o.org, o.central_repo
+    ev: dict = {"groups_visible": None, "groups_all": None, "group_runners": {},
+                "central_repo_runners": None}
+    vis = _gh_pages(gh, f"orgs/{org}/actions/runner-groups?visible_to_repository="
+                        f"{quote(central, safe='')}", "runner_groups", o,
+                    "runner groups visible to the central repo")
+    allg = _gh_pages(gh, f"orgs/{org}/actions/runner-groups", "runner_groups", o,
+                     "runner groups")
+    keep = ("id", "name", "visibility", "default", "inherited", "allows_public_repositories",
+            "restricted_to_workflows")
+    if vis is not None:
+        ev["groups_visible"] = [{k: (sanitize(str(g.get(k)))[:100] if k == "name" else g.get(k))
+                                 for k in keep} for g in vis if isinstance(g, dict)]
+        for g in ev["groups_visible"]:
+            rs = _gh_pages(gh, f"orgs/{org}/actions/runner-groups/{int(g['id'])}/runners",
+                           "runners", o, f"runners in group {g['name']}")
+            ev["group_runners"][str(g["id"])] = None if rs is None else [
+                _runner_brief(r) for r in rs if isinstance(r, dict)]
+    if allg is not None:
+        ev["groups_all"] = [{"id": g.get("id"), "name": sanitize(str(g.get("name")))[:100]}
+                            for g in allg if isinstance(g, dict)]
+    rr = _gh_pages(gh, f"repos/{org}/{central}/actions/runners", "runners", o,
+                   "runners registered on the central repo")
+    if rr is not None:
+        ev["central_repo_runners"] = [_runner_brief(r) for r in rr if isinstance(r, dict)]
+    return ev
+
+
+def select_windows_pool(ev: dict, central_private: bool | None, central_sets: list,
+                        group_form_ok: bool = GROUP_FORM_SUPPORTED):
+    info: dict = {"candidates": [], "unknown_groups": [], "excluded_groups": [],
+                  "not_granted_groups": [], "windows_pools_without_unique_label": []}
+    vis = ev.get("groups_visible")
+    repo_runners = ev.get("central_repo_runners")
+    if vis is None and not repo_runners:
+        return None, ("runner groups can't be listed (needs org 'Self-hosted runners: read' "
+                      "or admin:org)"), info
+    pools = []
+    for g in vis or []:
+        if g.get("restricted_to_workflows"):
+            info["excluded_groups"].append(f"{g['name']} (restricted to selected workflows)")
+            continue
+        if central_private is False and not g.get("allows_public_repositories"):
+            info["excluded_groups"].append(f"{g['name']} (not allowed for public repos)")
+            continue
+        rs = ev.get("group_runners", {}).get(str(g["id"]))
+        if not rs:
+            info["unknown_groups"].append(g["name"])
+            continue
+        pools.append((f"group:{g['name']}", g, rs))
+    if repo_runners:
+        pools.append(("repo-registered on central", None, repo_runners))
+    vis_ids = {g["id"] for g in vis or []}
+    info["not_granted_groups"] = [g["name"] for g in ev.get("groups_all") or []
+                                  if g.get("id") not in vis_ids]
+
+    def names(r, custom_only=False):
+        return {(x.get("name") or "").lower(): x.get("name") for x in r.get("labels") or []
+                if not custom_only or x.get("type") == "custom"}
+
+    visible = [r for _, _, rs in pools for r in rs]
+    for pool, g, rs in pools:
+        win = [r for r in rs if str(r.get("os", "")).lower() == "windows"]
+        if not win:
+            continue
+        win_ids = {id(r) for r in win}
+        common = None
+        for r in win:
+            labs = names(r, custom_only=True)
+            common = dict(labs) if common is None else {k: v for k, v in common.items() if k in labs}
+        ok = sorted(v for k, v in (common or {}).items()
+                    if _LABEL_ONLY_RE.match(v or "") and all(
+                        id(r) in win_ids for r in visible if k in names(r)))
+        paired = any(all(lab in names(r) for lab in s) for s in
+                     (runner_labels_of(v) for v in central_sets) if s for r in rs)
+        if ok:
+            info["candidates"].append({"pool": pool, "value": ok[0], "paired": paired})
+        elif g is not None and group_form_ok and len(win) == len(rs) and \
+                _GROUP_NAME_RE.match(g["name"]):
+            info["candidates"].append({"pool": pool, "value": {"group": g["name"]},
+                                       "paired": paired})
+        else:
+            info["windows_pools_without_unique_label"].append(pool)
+    cands = info["candidates"]
+    if any(c["paired"] for c in cands):
+        cands = [c for c in cands if c["paired"]]
+    elif info["unknown_groups"]:
+        return None, (f"{len(info['unknown_groups'])} runner group(s) visible to the central "
+                      f"repo list no runners (possibly scaled-to-zero scale sets); set the "
+                      f"Windows label in --runner-map"), info
+    if len(cands) == 1:
+        return cands[0]["value"], f"single Windows pool {cands[0]['pool']}", info
+    if not cands:
+        return None, "no Windows self-hosted pool with a unique label is visible to the central repo", info
+    return None, (f"{len(cands)} Windows pools found ({', '.join(c['pool'] for c in cands)}); "
+                  f"pick one in --runner-map"), info
+
+
+def load_runner_cache(path: str | None) -> dict:
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError) as e:
+        log.warning("Ignoring unreadable --runner-cache %s: %s", path, e)
+        return {}
+
+
+def save_runner_cache(path: str | None, cache: dict) -> None:
+    if not path:
+        return
+
+    def write(tmp: str) -> None:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cache, f, indent=2, sort_keys=True)
+    try:
+        _atomic_write_text(path, write)
+    except OSError as e:
+        log.warning("Failed writing --runner-cache %s: %s", path, e)
+
+
+def resolve_discovered(gh: GhClient, o: OrgRunners, cache: dict, refresh: bool,
+                       cache_path: str | None):
+    if o.discovery is not None:
+        return o.discovered
+    entry = cache.get(o.org.lower())
+    fresh = isinstance(entry, dict) and not refresh and \
+        time.time() - float(entry.get("epoch") or 0) < RUNNER_CACHE_TTL_SECONDS and \
+        entry.get("central_repo") == o.central_repo and isinstance(entry.get("evidence"), dict)
+    if fresh:
+        ev = entry["evidence"]
+        o.cache_used = True
+    else:
+        ev = discover_runner_pools(gh, o)
+    label, reason, info = select_windows_pool(ev, o.central_private, o.central_label_sets())
+    o.discovery = {"evidence": ev, **info}
+    o.discovered, o.discovery_reason = label, reason
+    if not fresh:
+        cache[o.org.lower()] = {
+            "org": o.org, "central_repo": o.central_repo, "epoch": time.time(),
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "evidence": ev, "central": {k: v for k, v in o.summary().items()
+                                        if k.startswith(("central", "actions"))},
+            "chosen": label, "reason": reason}
+        save_runner_cache(cache_path, cache)
+    return label
+
+
+@dataclass
+class RunnerChoice:
+    label: object = None
+    keys: tuple = ()
+    source: str = "none"
+    reason: str = ""
+    preserve: str = ""
+    skip_repo: str = ""
+    notes: list = field(default_factory=list)
+
+
+def choose_runner(windows_bound: bool, sast: bool, sca: bool, existing_text: str | None,
+                  existing_managed: bool, org: OrgRunners | None, args,
+                  discover=None) -> RunnerChoice:
+    c = RunnerChoice()
+    cfg = extract_runner_config(existing_text) if existing_text else None
+    if cfg and cfg["error"]:
+        if cfg["has_runs_on"]:
+            c.skip_repo = (f"repo veracode.yml sets runs_on in a form this tool can't parse "
+                           f"safely ({cfg['error']})")
+            c.source, c.reason = "repo", c.skip_repo
+            return c
+        cfg = None
+    owned = bool(cfg) and existing_managed and tool_owned_runner(existing_text, cfg)
+    if cfg and cfg["blocks"] and not owned:
+        c.preserve = top_level_blocks(existing_text)
+    if cfg and runner_set(cfg) and not owned:
+        c.source = "repo"
+        c.reason = "repo veracode.yml sets runs_on; kept as is"
+        if unaccepted_runner_form(cfg):
+            c.notes.append(UNACCEPTED_FORM_NOTE)
+        return c
+    if not windows_bound:
+        c.source = "central"
+        c.reason = "not Windows-bound; central runner applies"
+        return c
+    if org is None:
+        c.reason = "runner selection off"
+        return c
+    if org.map_entry.get("skip_runner"):
+        c.reason = "runner map: skip_runner"
+        return c
+    custom_workflow = (cfg or {}).get("custom_workflow") or org.central_custom_workflow
+    keys = []
+    if sast and not custom_workflow:
+        keys.append("veracode_static_scan")
+    if sca:
+        if org.sca_build_supported:
+            keys.append("veracode_sca_scan")
+        else:
+            c.notes.append("SCA stays on the default runner (central SCA workflow has no "
+                           "build_runs_on)")
+    if not keys:
+        if sast and custom_workflow:
+            c.source = "custom_workflow"
+            c.reason = (f"use_custom_workflow '{sanitize(custom_workflow)}': the repo's own "
+                        f"workflow picks the build runner")
+        else:
+            c.reason = "no build-based scan can take a runner"
+        return c
+    if org.central_state != "ok":
+        c.reason = (f"central config {org.central_state} ({org.central_error}); runner left "
+                    f"alone")
+        return c
+    blocks = (cfg or {}).get("blocks", []) if c.preserve else []
+    custom = org.central_custom
+    mapped = org.map_entry.get("windows")
+    label = source = None
+    if custom:
+        if mapped is not None:
+            if is_hosted_runner(mapped):
+                c.reason = ("runner map gives a GitHub-hosted label, but this org's central "
+                            "config uses custom runners")
+                return c
+            label, source = mapped, "override_file"
+        else:
+            found = discover() if discover else None
+            if found is None:
+                c.reason = ("needs_windows_runner_label: central config uses custom runners; "
+                            + (org.discovery_reason or "discovery unavailable"))
+                return c
+            label, source = found, "discovered"
+    else:
+        if mapped is not None:
+            label, source = mapped, "override_file"
+        elif getattr(args, "prefer_discovered_runner", False) and discover and discover():
+            label, source = org.discovered, "discovered"
+        else:
+            blockers = []
+            if org.map_entry.get("standard_hosted_disabled"):
+                blockers.append("runner map: standard hosted runners disabled")
+            if org.actions_central is False:
+                blockers.append("Actions is disabled for the central repo")
+            if org.windows_build_supported is not True:
+                blockers.append("central repo has no Windows build job (integration v1.0.3+)"
+                                if org.windows_build_supported is False else
+                                "central build workflow unreadable")
+            if blockers:
+                c.reason = "; ".join(blockers) + "; runner left alone"
+                return c
+            label, source = args.windows_runner, "tool_default"
+    try:
+        render_runner(label)
+    except ValueError as e:
+        c.reason = f"{source} runner rejected: {e}"
+        return c
+    out_keys = tuple(keys)
+    if getattr(args, "runner_scope", "build") == "all":
+        if custom:
+            c.notes.append("--runner-scope all ignored: central runner is custom, "
+                           "default.runs_on not written")
+        elif "default" in blocks:
+            c.notes.append("repo has its own default block; build scope used")
+        else:
+            out_keys = ("default",)
+    if out_keys != ("default",) and "actions" in blocks:
+        c.reason = ("repo veracode.yml has its own actions block; add the build runs_on "
+                    "there by hand (the tool doesn't rewrite hand-written blocks)")
+        return c
+    c.label, c.source, c.keys = label, source, out_keys
+    c.reason = {"override_file": "runner map", "discovered": org.discovery_reason,
+                "tool_default": "central runners are GitHub-hosted"}[source]
+    if custom_workflow and sast:
+        c.notes.append("static build uses use_custom_workflow; no static build runner")
+    return c
+
+
+def print_runner_summary(summaries: dict) -> None:
+    for org, s in summaries.items():
+        print(f"\n----- runners: {org} -----")
+        print(f"  central: {s['central_state']}"
+              + (f" ({s['central_error']})" if s["central_error"] else "")
+              + f"; default={s['central_default_runner'] or 'unset'}"
+              + "; build=" + (", ".join(f"{k}={v}" for k, v in s["central_build_runners"].items())
+                              or "unset")
+              + f"; custom={s['central_custom']}")
+        print(f"  central workflows: sca build_runs_on={s['central_sca_build_runner_supported']}"
+              f", windows build={s['central_windows_supported']}; Actions org="
+              f"{s['actions_enabled_org']} central={s['actions_enabled_central']}")
+        if s.get("central_runner_form_rejected"):
+            print(f"  WARNING: central {UNACCEPTED_FORM_NOTE}")
+        if s["runner_map"]:
+            print(f"  runner map: {json.dumps(s['runner_map'])}")
+        if s["discovery"] is not None:
+            print(f"  discovery: {s['discovered_windows_runner'] or 'none'} "
+                  f"({s['discovery_reason']}){' [cache]' if s['discovery_from_cache'] else ''}")
+        for gap in s["permission_gaps"]:
+            print(f"  missing: {gap}")
+
+
+# ---------------------------------------------------------------------------
 # veracode.yml generation (minimal overrides only)
 # ---------------------------------------------------------------------------
 
 def build_override_yaml(decision: ScanDecision, platform_analysis: str | None,
                         runner_scope: str = "build",
-                        disable_issue_triggers: bool = True) -> str | None:
+                        disable_issue_triggers: bool = True,
+                        runner_keys: tuple | None = None, preserved: str = "",
+                        keep_preserved: bool = False) -> str | None:
     """Return repo-level veracode.yml content, or None if no override needed.
 
     Only disabled sections (and, when detected, a Windows runner) are
@@ -2444,6 +3427,10 @@ def build_override_yaml(decision: ScanDecision, platform_analysis: str | None,
     in the integration's workflows moves every job (check run, cleanup, SCA,
     IaC/secrets) onto the Windows runner.
     """
+    if runner_keys is None and decision.runner:
+        runner_keys = (("default",) if runner_scope == "all" else
+                       tuple(SECTION_KEYS[k] for k in ("sast", "sca") if getattr(decision, k)))
+    scope = "all" if runner_keys == ("default",) else "build"
     parts = [
         f"{MANAGED_MARKER} (settings below are regenerated; edit the tool's "
         f"--config instead)",
@@ -2451,22 +3438,21 @@ def build_override_yaml(decision: ScanDecision, platform_analysis: str | None,
         f"#            SCA={decision.sca} ({decision.reasons['sca']})",
         f"#            IaC={decision.iac} ({decision.reasons['iac']})",
         f"#            Runner={decision.runner or 'default'}"
-        f"{' (' + runner_scope + ' scope)' if decision.runner else ''} "
-        f"({decision.reasons.get('runner', '')})",
+        f"{' (' + scope + ' scope)' if decision.runner else ''} "
+        f"({sanitize(decision.reasons.get('runner', ''))})",
         "",
     ]
     wrote_section = False
-    if decision.runner:
-        if not RUNNER_LABEL_RE.match(decision.runner):
-            raise ValueError(f"unsafe runner label {decision.runner!r}")
-        if runner_scope == "all":
-            parts.append(f"default:\n  runs_on: {decision.runner}\n")
+    if preserved:
+        parts.append(preserved)
+    if decision.runner and runner_keys:
+        runner = render_runner(decision.runner)
+        if runner_keys == ("default",):
+            parts.append(f"default:\n  runs_on: {runner}\n")
         else:
             block = ["actions:"]
-            for kind in ("sast", "sca"):
-                if getattr(decision, kind):
-                    block.append(f"  {SECTION_KEYS[kind]}:\n    build:\n"
-                                 f"      runs_on: {decision.runner}")
+            for key in runner_keys:
+                block.append(f"  {key}:\n    build:\n      runs_on: {runner}")
             parts.append("\n".join(block) + "\n")
         wrote_section = True
     for kind, key in SECTION_KEYS.items():
@@ -2477,7 +3463,7 @@ def build_override_yaml(decision: ScanDecision, platform_analysis: str | None,
         elif kind == "sast" and platform_analysis is not None:
             parts.append(f"{key}:\n  analysis_on_platform: {platform_analysis}\n")
             wrote_section = True
-    return "\n".join(parts) if wrote_section else None
+    return "\n".join(parts) if wrote_section or (preserved and keep_preserved) else None
 
 
 def git_blob_sha(content: str) -> str:
@@ -2650,7 +3636,6 @@ def create_pr(gh: GhClient, org: str, repo: str, base: str, head: str,
             f"- **{k.upper()}**: {'enabled' if getattr(decision, k) else 'disabled'}"
             f" {_md(decision.reasons[k])}" for k in SECTION_KEYS)
         + f"\n- **Runner**: {decision.runner or 'central default'}"
-          f"{' (' + runner_scope + ' scope)' if decision.runner else ''}"
           f" {_md(decision.reasons.get('runner', ''))}"
         + "\n\nNote: static push/pr triggers only control pipeline scans. Platform "
           "sandbox/policy scans are governed by analysis_on_platform and are "
@@ -2778,6 +3763,10 @@ def write_csv_report(path: str, report: list[dict]) -> None:
         # Appended after the original columns so positional consumers of
         # earlier CSVs keep working.
         "error_category",
+        "central_default_runner", "central_build_runner", "repo_runner",
+        "runner_source", "runner_decision_reason",
+        "central_sca_build_runner_supported", "central_windows_supported",
+        "actions_enabled_central",
     ]
     _atomic_write_text(path, lambda tmp: _write_csv_rows(tmp, fieldnames, report))
 
@@ -2814,6 +3803,11 @@ def _write_csv_rows(path: str, fieldnames: list[str], report: list[dict]) -> Non
                 "carried_over": r.get("carried_over", False),
                 "error_category": r.get("error_category", ""),
             }
+            for k in ("central_default_runner", "central_build_runner", "repo_runner",
+                      "runner_source", "runner_decision_reason",
+                      "central_sca_build_runner_supported", "central_windows_supported",
+                      "actions_enabled_central"):
+                row[k] = r.get(k, "")
             writer.writerow({k: _csv_cell(v) for k, v in row.items()})
 
 
@@ -2899,9 +3893,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
                          "default: runs_on, which moves every job (check run, "
                          "cleanup, IaC/secrets) to Windows too.")
     ap.add_argument("--windows-runner", default="windows-latest",
-                    help="Runner label written for Windows-bound builds "
-                         "(default windows-latest). Use your self-hosted label, "
-                         "or a flow list like '[self-hosted, windows]'.")
+                    help="Runner label written for Windows-bound builds in orgs "
+                         "whose central runner is GitHub-hosted (default "
+                         "windows-latest). Several labels: 'self-hosted, windows' "
+                         "(written as one comma-separated string, the only list "
+                         "form the Workflow App accepts).")
+    ap.add_argument("--runner-map", default=None, metavar="FILE",
+                    help="JSON per org: {\"org\": {\"windows\": \"label\", "
+                         "\"standard_hosted_disabled\": true, \"skip_runner\": true}}. "
+                         "Always wins over discovery.")
+    ap.add_argument("--runner-cache", default="runner-cache.json", metavar="FILE",
+                    help="Runner discovery cache (default runner-cache.json; "
+                         "reused for 24h). Empty string disables it.")
+    ap.add_argument("--refresh-runners", action="store_true",
+                    help="Ignore the runner cache and discover runner groups again")
+    ap.add_argument("--prefer-discovered-runner", action="store_true",
+                    help="In orgs whose central runner is GitHub-hosted, use a single "
+                         "discovered self-hosted Windows pool instead of --windows-runner")
     ap.add_argument("--deep-dotnet", action="store_true",
                     help="Extend project-file inspection to every repo with "
                          ".csproj/.vbproj/.fsproj files, even without weak "
@@ -2961,7 +3969,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def process_org(gh: GhClient, org: str, repos: list[dict], args, mx: Matrices,
                 excludes: list[str], iac_mode: str,
                 resume_done: set[tuple[str, str]], report: list[dict],
-                summary: dict, on_repo_done=None) -> None:
+                summary: dict, on_repo_done=None,
+                org_runners: OrgRunners | None = None,
+                runner_cache: dict | None = None) -> None:
     """Filter, inspect, decide and deliver for every repo of one org.
     Per-repo failures are recorded and never stop the org or the run.
     KeyboardInterrupt and GhAuthError propagate so the caller can flush
@@ -3019,6 +4029,15 @@ def process_org(gh: GhClient, org: str, repos: list[dict], args, mx: Matrices,
     if todo:
         stale_pr_repos = search_open_scoping_prs(gh, org, args.branch_name)
 
+    cache = runner_cache if runner_cache is not None else {}
+
+    def discover():
+        if org_runners is None:
+            return None
+        return resolve_discovered(gh, org_runners, cache,
+                                  getattr(args, "refresh_runners", False),
+                                  getattr(args, "runner_cache", None))
+
     for idx, repo in enumerate(todo, 1):
         name = repo["name"]
         log.info("[%s %d/%d] %s", org, idx, len(todo), name)
@@ -3067,15 +4086,79 @@ def process_org(gh: GhClient, org: str, repos: list[dict], args, mx: Matrices,
             decision = decide(info, mx, deep_hits, dotnet_hit, win_signals,
                               iac_mode=iac_mode,
                               windows_runner=args.windows_runner)
-            if args.runner == "off":
-                if decision.runner:
-                    decision.reasons["runner"] = ("windows signals detected "
-                                                  "but runner selection "
-                                                  "disabled via --runner off")
-                decision.runner = None
-            content = build_override_yaml(
-                decision, args.platform_analysis, args.runner_scope,
-                disable_issue_triggers=not args.keep_issue_triggers)
+            windows_bound = decision.runner is not None
+            detect_reason = decision.reasons.get("runner", "")
+            runner_org = org_runners if args.runner == "auto" else None
+
+            def plan(text, managed):
+                ch = choose_runner(windows_bound, decision.sast, decision.sca, text,
+                                   managed, runner_org, args, discover)
+                decision.runner = (render_runner(ch.label) if ch.label is not None
+                                   else None)
+                decision.reasons["runner"] = sanitize(
+                    f"{ch.source}: " + "; ".join([ch.reason] + ch.notes)
+                    + (f" ({detect_reason})" if windows_bound else "")) if (
+                    windows_bound or ch.source != "central") else detect_reason
+                if ch.skip_repo:
+                    return ch, None
+                return ch, build_override_yaml(
+                    decision, args.platform_analysis, args.runner_scope,
+                    disable_issue_triggers=not args.keep_issue_triggers,
+                    runner_keys=ch.keys, preserved=ch.preserve,
+                    keep_preserved=managed)
+
+            existing_text = None
+            existing_managed = False
+            choice, content = plan(None, False)
+            if info.existing_veracode_sha and (
+                    content is None
+                    or git_blob_sha(content) != info.existing_veracode_sha):
+                pre_oid, pre_text = prefetched_blobs.get(name, (None, None))
+                if pre_oid == info.existing_veracode_sha:
+                    existing_text = pre_text  # same blob, no REST read
+                else:
+                    existing_text = fetch_blob_text(gh, org, name,
+                                                    info.existing_veracode_sha)
+                existing_managed = existing_text is not None and is_managed(existing_text)
+                if existing_text is not None:
+                    choice, content = plan(existing_text, existing_managed)
+
+            repo_cfg = extract_runner_config(existing_text) if existing_text else None
+            if repo_cfg and not repo_cfg["error"]:
+                repo_values = {"default": repo_cfg["default"],
+                               **{f"actions.{k}.build": v
+                                  for k, v in repo_cfg["build"].items()}}
+                repo_runner = runner_text(
+                    {k: v for k, v in repo_values.items() if v is not None} or None)
+            else:
+                repo_runner = "unparseable" if repo_cfg and repo_cfg["has_runs_on"] else ""
+            runner_fields = {
+                "windows_bound": windows_bound,
+                "repo_runner": repo_runner,
+                "runner_source": choice.source,
+                "runner_decision_reason": sanitize(
+                    "; ".join([choice.reason] + choice.notes)),
+            }
+            if org_runners is not None:
+                runner_fields.update({
+                    "central_default_runner": runner_text(org_runners.central_default),
+                    "central_build_runner": runner_text(org_runners.central_build or None),
+                    "central_sca_build_runner_supported": org_runners.sca_build_supported,
+                    "central_windows_supported": org_runners.windows_build_supported,
+                    "actions_enabled_central": org_runners.actions_central,
+                })
+            if choice.skip_repo:
+                log.warning("[%s/%s] %s; skipped", org, name, choice.skip_repo)
+                summary["skipped"].append((label(name), choice.skip_repo))
+                report.append({"org": org, "repo": name,
+                               "default_branch": info.default_branch,
+                               "existing_file": "managed" if existing_managed else "unmanaged",
+                               "outcome": "skipped_runner_unparseable", **runner_fields})
+                continue
+            if windows_bound and choice.label is None and choice.source not in (
+                    "repo", "custom_workflow") and args.runner == "auto":
+                summary.setdefault("runner_unresolved", []).append(
+                    (label(name), decision.reasons["runner"][:200]))
 
             log.info("[%s/%s] SAST=%s SCA=%s IaC=%s runner=%s", org, name,
                      decision.sast, decision.sca, decision.iac,
@@ -3104,12 +4187,11 @@ def process_org(gh: GhClient, org: str, repos: list[dict], args, mx: Matrices,
                             "override_written": content is not None,
                             "existing_file": None,
                             "action": None,
-                            "outcome": None}
+                            "outcome": None,
+                            **runner_fields}
             report.append(report_entry)
 
             # --- Existing file: managed (ours) or hand-written? ---
-            existing_text = None
-            existing_managed = False
             if info.existing_veracode_sha:
                 if content is not None and \
                         git_blob_sha(content) == info.existing_veracode_sha:
@@ -3121,13 +4203,6 @@ def process_org(gh: GhClient, org: str, repos: list[dict], args, mx: Matrices,
                     reconcile_open_pr(gh, org, name, args, stale_pr_repos,
                                       report_entry, "already_correct")
                     continue
-                pre_oid, pre_text = prefetched_blobs.get(name, (None, None))
-                if pre_oid == info.existing_veracode_sha:
-                    existing_text = pre_text  # same blob, no REST read
-                else:
-                    existing_text = fetch_blob_text(gh, org, name,
-                                                    info.existing_veracode_sha)
-                existing_managed = existing_text is not None and is_managed(existing_text)
                 report_entry["existing_file"] = ("managed" if existing_managed
                                                  else "unmanaged")
 
@@ -3328,6 +4403,10 @@ def print_summary(summary: dict, orgs: list[str], org_errors: list[dict],
             print(f"  {why}: {n}")
     print(f"Failed: {len(summary['failed'])}")
     listing(summary["failed"])
+    unresolved = summary.get("runner_unresolved") or []
+    if unresolved:
+        print(f"Windows-bound, no runner written (review): {len(unresolved)}")
+        listing(unresolved)
     per_repo = (gh.api_calls / repos_seen) if repos_seen else 0.0
     print(f"GitHub API calls: {gh.api_calls} ({gh.write_calls} writes, "
           f"{gh.retries} retries, {gh.wait_seconds:.0f}s rate-limit/backoff "
@@ -3347,9 +4426,9 @@ def _validate_args(args) -> str | None:
         return f"--api-url {args.api_url!r} must be an http(s) URL"
     if args.no_iac and args.iac not in ("always", "off"):
         return f"--no-iac conflicts with --iac {args.iac}"
-    if not RUNNER_LABEL_RE.match(args.windows_runner):
+    if split_runner_labels(args.windows_runner) is None:
         return (f"--windows-runner {args.windows_runner!r} is not a valid "
-                f"runner label or flow list")
+                f"runner label or comma-separated label list")
     if not valid_branch_name(args.branch_name):
         return (f"--branch-name {args.branch_name!r} is not a valid git branch "
                 f"name")
@@ -3457,6 +4536,17 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as e:
         log.error("%s", e)
         return 2
+    runner_map: dict = {}
+    if args.runner_map:
+        try:
+            runner_map = load_runner_map(args.runner_map)
+        except (OSError, ValueError) as e:
+            log.error("Cannot use --runner-map %s: %s", args.runner_map, e)
+            return 2
+    runner_cache = load_runner_cache(args.runner_cache or None)
+    runner_summaries: dict = {}
+    gh_host = (os.environ.get("GH_HOST") or "github.com").strip().lower()
+    ghes = gh_host not in ("github.com", "api.github.com") and not gh_host.endswith(".ghe.com")
 
     # The central config repo must never receive an override, even when the
     # user supplies a custom --exclude list (which replaces the default
@@ -3569,6 +4659,7 @@ def main(argv: list[str] | None = None) -> int:
                              "retries": gh.retries,
                              "rate_limit_wait_seconds": round(gh.wait_seconds, 1)},
                    "org_errors": org_errors,
+                   "runner_summary": runner_summaries,
                    "repos": report}
 
             def write_json(tmp: str) -> None:
@@ -3647,8 +4738,17 @@ def main(argv: list[str] | None = None) -> int:
             except GhError as e:
                 org_failed(org, "cannot list repos", e)
                 continue
-            process_org(gh, org, repos, args, mx, excludes, iac_mode,
-                        resume_done, report, summary, on_repo_done)
+            org_runners = None
+            if args.runner == "auto":
+                org_runners = gather_org_runners(gh, org, args.central_repo, runner_map, ghes)
+                runner_summaries[org] = org_runners.summary()
+            try:
+                process_org(gh, org, repos, args, mx, excludes, iac_mode,
+                            resume_done, report, summary, on_repo_done,
+                            org_runners=org_runners, runner_cache=runner_cache)
+            finally:
+                if org_runners is not None:
+                    runner_summaries[org] = org_runners.summary()
     except KeyboardInterrupt:
         interrupted = True
         log.warning("Interrupted. Writing partial reports for the %d repos "
@@ -3669,6 +4769,8 @@ def main(argv: list[str] | None = None) -> int:
                 pass
         flush_reports()
 
+    if runner_summaries and (args.dry_run or args.verbose):
+        print_runner_summary(runner_summaries)
     print_summary(summary, orgs, org_errors, gh, time.monotonic() - started,
                   progress["repos"], args.verbose)
     # Exit codes match the sibling bulk tools: 0 ok, 2 any repo or org
