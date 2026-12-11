@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """
-Requirements: an authenticated gh CLI (GH_TOKEN, GITHUB_TOKEN, or `gh auth
-login`) with scopes repo, workflow, read:org (plus read:enterprise for
---enterprise), SSO-authorized for every target org. Python 3.9+, stdlib only.
+Requirements: the gh CLI and Python 3.9+. Authentication is either a GitHub
+App (GITHUB_APP_ID + GITHUB_APP_PRIVATE_KEY, needs PyJWT[crypto]; one
+installation token per org) or a token gh resolves (GH_TOKEN, GITHUB_TOKEN,
+`gh auth login`) with scopes repo, workflow, read:org (plus read:enterprise
+for --enterprise), SSO-authorized for every target org. Stdlib only in token
+mode.
 
 Usage:
   python3 script.py --org my-org --dry-run --report audit.json
@@ -10,6 +13,7 @@ Usage:
   python3 script.py --orgs-file orgs.txt --report run1.json
   python3 script.py --enterprise my-ent --dry-run --report audit.json
   python3 script.py --enterprise my-ent --orgs-file pilot.txt
+  python3 script.py --app-installations --dry-run --report audit.json
   python3 script.py --org my-org --iac artifacts --direct-commit
   python3 script.py --org my-org --resume-from run1.json --report run2.json
 """
@@ -21,17 +25,24 @@ import base64
 import csv
 import fnmatch
 import hashlib
+import http.client
 import json
 import logging
 import os
 import random
 import re
+import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections import deque
 from dataclasses import dataclass, field, asdict
+from pathlib import Path
 from urllib.parse import quote
 
 log = logging.getLogger("veracode-provision")
@@ -572,9 +583,14 @@ class ReadOnlyViolation(RuntimeError):
     """A write was attempted on a read-only (--dry-run) client."""
 
 
+class CrossOrgViolation(RuntimeError):
+    pass
+
+
 # Error categories recorded in reports (error_category) so administrators
 # can act on failures in bulk instead of reading every message.
 _ERROR_PATTERNS = (
+    ("app_not_installed", r"github app .*(?:is not installed on org|is suspended)"),
     ("auth", r"\bhttp 401\b|bad credentials|requires authentication|gh auth login"),
     ("rate_limit", r"secondary rate limit|abuse detection|\bhttp 429\b|"
                    r"api rate limit exceeded|rate.limited"),
@@ -600,6 +616,8 @@ def classify_error(exc: BaseException) -> str:
         return "unknown"
     if isinstance(exc, ReadOnlyViolation):
         return "dry_run_guard"
+    if isinstance(exc, CrossOrgViolation):
+        return "cross_org_guard"
     return "unexpected"
 
 
@@ -640,7 +658,10 @@ class GhClient:
     def __init__(self, min_interval: float = 0.25, min_remaining: int = 100,
                  check_every: int = 50, max_retries: int = 6,
                  timeout: float = 120.0, write_interval: float = 1.0,
-                 writes_per_hour: int = 450, read_only: bool = False):
+                 writes_per_hour: int = 450, read_only: bool = False,
+                 auth: GitHubAppAuth | None = None):
+        self.auth = auth
+        self.org: str | None = None
         self.min_interval = min_interval
         self.min_remaining = min_remaining
         self.check_every = check_every
@@ -667,6 +688,66 @@ class GhClient:
             if a in ("-X", "--method") and args[i + 1].upper() in cls.WRITE_METHODS:
                 return True
         return False
+
+    _VALUE_FLAGS = frozenset((
+        "-f", "-F", "--field", "--raw-field", "-H", "--header", "--jq", "-q",
+        "-t", "--template", "--input", "-X", "--method", "--title", "--body",
+        "--comment", "--base", "--head", "--state", "--json", "--limit", "-L"))
+    _REST_ORG_RE = re.compile(r"^/?(?:orgs|repos)/([^/?#\s]+)", re.I)
+    _PR_URL_RE = re.compile(r"^https?://[^/]+/([^/\s]+)/[^/\s]+/pull/\d+", re.I)
+    _SEARCH_ORG_RE = re.compile(
+        r"(?:^|\s)(?:org|user|owner):(\S+)|(?:^|\s)repo:([^/\s]+)/", re.I)
+    _GRAPHQL_ORG_RE = re.compile(r"\b(?:owner|login)\s*:\s*\"([^\"]*)\"")
+
+    def use_org(self, org: str) -> None:
+        self.org = org
+        if self.auth is not None:
+            log.debug("[%s] gh calls use this org's GitHub App installation "
+                      "token", org)
+
+    def _env(self) -> dict | None:
+        if self.auth is None:
+            return None
+        if not self.org:
+            raise AppAuthError("no org selected for the installation token")
+        token = self.auth.token(self.org)
+        env = {k: v for k, v in os.environ.items() if k.upper() != "GITHUB_TOKEN"}
+        env["GH_TOKEN"] = token
+        env["GH_ENTERPRISE_TOKEN"] = token
+        return env
+
+    def _check_org_context(self, args: list[str]) -> None:
+        if not self.org:
+            return
+        named: list[str] = []
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a in ("-R", "--repo") and i + 1 < len(args):
+                parts = args[i + 1].split("/")
+                named.append(parts[-2] if len(parts) >= 2 else parts[0])
+                i += 2
+                continue
+            if a in self._VALUE_FLAGS and i + 1 < len(args):
+                if a in ("-f", "-F", "--field", "--raw-field"):
+                    key, _, val = args[i + 1].partition("=")
+                    if key == "q":
+                        named += [x or y for x, y in self._SEARCH_ORG_RE.findall(val)]
+                    elif key == "query":
+                        named += self._GRAPHQL_ORG_RE.findall(val)
+                    elif key in ("owner", "org", "login"):
+                        named.append(val)
+                i += 2
+                continue
+            m = self._REST_ORG_RE.match(a) or self._PR_URL_RE.match(a)
+            if m:
+                named.append(urllib.parse.unquote(m.group(1)))
+            i += 1
+        other = sorted({n for n in named if n.lower() != self.org.lower()})
+        if other:
+            raise CrossOrgViolation(
+                f"refusing a call that names {', '.join(sanitize(n) for n in other)} "
+                f"while working on org {self.org}: {_short_cmd(['gh'] + args)}")
 
     def _sleep(self, seconds: float) -> None:
         self.wait_seconds += seconds
@@ -698,6 +779,8 @@ class GhClient:
 
     def _maybe_check_rate_limit(self) -> None:
         if not self._rate_limit_supported or self.check_every <= 0:
+            return
+        if self.auth is not None and not self.org:
             return
         self._calls_since_check += 1
         if self._calls_since_check < self.check_every:
@@ -734,6 +817,8 @@ class GhClient:
             log.debug("rate_limit check failed, continuing: %s", e)
 
     def _run_once(self, args: list[str]) -> str:
+        if self.auth is not None:
+            self._check_org_context(args)
         if self.is_write(args):
             if self.read_only:
                 raise ReadOnlyViolation(
@@ -742,19 +827,32 @@ class GhClient:
             self._pace_write()
         else:
             self._throttle()
-        self.api_calls += 1
-        try:
-            proc = subprocess.run(["gh"] + args, capture_output=True, text=True,
-                                  timeout=self.timeout)
-        except subprocess.TimeoutExpired as e:
-            out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
-            raise GhError(["gh"] + args, -1,
-                          f"gh timed out after {self.timeout:.0f}s", out)
-        if proc.returncode == 0:
-            return proc.stdout
-        stderr = proc.stderr or ""
-        cls = GhAuthError if self.AUTH_RE.search(stderr.lower()) else GhError
-        raise cls(["gh"] + args, proc.returncode, stderr, proc.stdout or "")
+        renewed = False
+        while True:
+            try:
+                env = self._env()
+            except AppAuthError as e:
+                raise GhError(["gh"] + args, -1, f"GitHub App: {e}") from None
+            self.api_calls += 1
+            try:
+                proc = subprocess.run(["gh"] + args, capture_output=True, text=True,
+                                      timeout=self.timeout, env=env)
+            except subprocess.TimeoutExpired as e:
+                out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+                raise GhError(["gh"] + args, -1,
+                              f"gh timed out after {self.timeout:.0f}s", out)
+            if proc.returncode == 0:
+                return proc.stdout
+            stderr = proc.stderr or ""
+            auth_failed = bool(self.AUTH_RE.search(stderr.lower()))
+            if auth_failed and self.auth is not None and self.org and not renewed:
+                log.warning("[%s] installation token rejected (HTTP 401); "
+                            "minting a new one and retrying once", self.org)
+                self.auth.invalidate(self.org)
+                renewed = True
+                continue
+            cls = GhAuthError if auth_failed else GhError
+            raise cls(["gh"] + args, proc.returncode, stderr, proc.stdout or "")
 
     def run(self, args: list[str], ok_statuses: tuple[int, ...] = (),
             max_retries: int | None = None) -> str:
@@ -818,6 +916,250 @@ class GhClient:
     def json(self, args: list[str], **kw):
         out = self.run(args, **kw)
         return json.loads(out) if out.strip() else None
+
+
+# ---------------------------------------------------------------------------
+# GitHub App auth: one installation token per org
+# ---------------------------------------------------------------------------
+
+class AppAuthError(RuntimeError):
+    pass
+
+
+class AppNotInstalledError(AppAuthError):
+    pass
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _load_app_private_key(value: str) -> str:
+    text = value.strip()
+    if "-----BEGIN" not in text:
+        try:
+            path = Path(text).expanduser()
+            found = path.is_file()
+        except (OSError, ValueError):
+            found = False
+        if not found:
+            raise AppAuthError("GITHUB_APP_PRIVATE_KEY must be a PEM private key "
+                               "or the path to a .pem file")
+        text = path.read_text(encoding="utf-8").strip()
+    if "\\n" in text and "\n" not in text:
+        text = text.replace("\\n", "\n")
+    return text + "\n"
+
+
+class GitHubAppAuth:
+    REFRESH_MARGIN = 600
+    JWT_TTL = 540
+    TIMEOUT = 30
+
+    def __init__(self, app_id: str, private_key: str, api_base: str,
+                 user_agent: str = "github-app-auth"):
+        self.app_id = str(app_id).strip()
+        self.private_key = private_key
+        self.api_base = api_base.rstrip("/")
+        self.user_agent = user_agent
+        self._lock = threading.Lock()
+        self._org_locks: dict = {}
+        self._jwt: tuple = ("", 0.0)
+        self._installation_ids: dict = {}
+        self._tokens: dict = {}
+        self._not_installed: dict = {}
+        self._app: dict = {}
+        self._opener = urllib.request.build_opener(_NoRedirect())
+
+    @classmethod
+    def from_env(cls, api_base: str,
+                 user_agent: str = "github-app-auth") -> GitHubAppAuth | None:
+        app_id = (os.environ.get("GITHUB_APP_ID") or "").strip()
+        key = os.environ.get("GITHUB_APP_PRIVATE_KEY") or ""
+        if not app_id and not key.strip():
+            return None
+        if not app_id or not key.strip():
+            raise AppAuthError("set both GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY")
+        auth = cls(app_id, _load_app_private_key(key), api_base, user_agent)
+        auth.jwt()
+        return auth
+
+    def jwt(self) -> str:
+        with self._lock:
+            token, exp = self._jwt
+            if token and exp - time.time() > 60:
+                return token
+            try:
+                import jwt as pyjwt
+            except ImportError:
+                raise AppAuthError("GitHub App auth needs PyJWT with crypto: "
+                                   "pip install 'PyJWT[crypto]>=2.15.1'") from None
+            now = int(time.time())
+            payload = {"iat": now - 60, "exp": now + self.JWT_TTL, "iss": self.app_id}
+            try:
+                token = pyjwt.encode(payload, self.private_key, algorithm="RS256")
+            except Exception as e:
+                raise AppAuthError("cannot sign the GitHub App JWT: "
+                                   f"{type(e).__name__}") from None
+            token = token.decode() if isinstance(token, bytes) else token
+            self._jwt = (token, float(now + self.JWT_TTL))
+            return token
+
+    def _call(self, method: str, path: str, bearer: str | None, ok404: bool = False):
+        url = path if path.startswith(("https://", "http://")) else self.api_base + path
+        if not url.startswith(self.api_base + "/"):
+            raise AppAuthError(f"refusing to send credentials outside {self.api_base}")
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": self.user_agent,
+        }
+        if bearer:
+            headers["Authorization"] = f"Bearer {bearer}"
+        for attempt in range(4):
+            req = urllib.request.Request(url, data=b"" if method == "POST" else None,
+                                         method=method, headers=headers)
+            try:
+                with self._opener.open(req, timeout=self.TIMEOUT) as resp:
+                    raw = resp.read()
+                    return (json.loads(raw) if raw else None), resp.headers
+            except urllib.error.HTTPError as e:
+                status, hdrs, raw = e.code, e.headers, e.read()
+            except (OSError, http.client.HTTPException) as e:
+                if attempt == 3:
+                    raise AppAuthError(f"{method} {path}: network error: {e}") from None
+                time.sleep(2 ** attempt)
+                continue
+            if status == 404 and ok404:
+                return None, hdrs
+            retry_after = (hdrs.get("Retry-After") or "").strip()
+            limited = status == 429 or (status == 403 and (
+                retry_after or hdrs.get("X-RateLimit-Remaining") == "0"))
+            if attempt < 3 and (status >= 500 or limited):
+                wait = int(retry_after) if retry_after.isdigit() else 2 ** attempt
+                if hdrs.get("X-RateLimit-Remaining") == "0" and \
+                        (hdrs.get("X-RateLimit-Reset") or "").isdigit():
+                    wait = int(hdrs["X-RateLimit-Reset"]) - int(time.time()) + 1
+                time.sleep(min(max(wait, 1), 300))
+                continue
+            try:
+                msg = json.loads(raw).get("message", "")
+            except (ValueError, AttributeError):
+                msg = raw[:200].decode(errors="replace")
+            raise AppAuthError(f"{method} {path}: HTTP {status} {msg}".rstrip())
+        raise AppAuthError(f"{method} {path}: gave up after retries")
+
+    def _org_lock(self, key: str) -> threading.Lock:
+        with self._lock:
+            return self._org_locks.setdefault(key, threading.Lock())
+
+    def app(self) -> dict:
+        if not self._app:
+            try:
+                self._app = self._call("GET", "/app", self.jwt())[0] or {}
+            except AppAuthError as e:
+                if "HTTP 401" in str(e) or "HTTP 404" in str(e):
+                    raise AppAuthError(f"{e} (check GITHUB_APP_ID matches the "
+                                       "private key, and the clock)") from None
+                raise
+        return self._app
+
+    def installation_id(self, org: str) -> int:
+        key = org.lower()
+        if key in self._not_installed:
+            raise AppNotInstalledError(self._not_installed[key])
+        if key not in self._installation_ids:
+            data, _ = self._call("GET", f"/orgs/{urllib.parse.quote(org)}/installation",
+                                 self.jwt(), ok404=True)
+            if not data or not data.get("id"):
+                self.app()
+                self._not_installed[key] = (
+                    f"GitHub App {self.app_id} is not installed on org '{org}'; "
+                    f"install it on the org ({self._app.get('html_url') or 'App settings'}"
+                    "/installations/new) and re-run")
+                raise AppNotInstalledError(self._not_installed[key])
+            if data.get("suspended_at"):
+                self._not_installed[key] = (
+                    f"GitHub App {self.app_id} installation on org '{org}' is suspended")
+                raise AppNotInstalledError(self._not_installed[key])
+            self._installation_ids[key] = int(data["id"])
+        return self._installation_ids[key]
+
+    def installed_orgs(self) -> list:
+        orgs, url = [], "/app/installations?per_page=100"
+        while url:
+            data, hdrs = self._call("GET", url, self.jwt())
+            for inst in data or []:
+                account = inst.get("account") or {}
+                if inst.get("target_type") == "Organization" and \
+                        not inst.get("suspended_at") and account.get("login"):
+                    orgs.append(account["login"])
+                    self._installation_ids[account["login"].lower()] = int(inst["id"])
+            m = re.search(r'<([^>]+)>;\s*rel="next"', hdrs.get("Link") or "")
+            url = m.group(1) if m else ""
+        return orgs
+
+    def _cached(self, key: str):
+        entry = self._tokens.get(key)
+        return entry if entry and entry[1] - time.time() > self.REFRESH_MARGIN else None
+
+    def token(self, org: str) -> str:
+        return self._entry(org)[0]
+
+    def permissions(self, org: str) -> dict:
+        return dict(self._entry(org)[2])
+
+    def _entry(self, org: str):
+        key = org.lower()
+        entry = self._cached(key)
+        if entry:
+            return entry
+        with self._org_lock(key):
+            entry = self._cached(key)
+            if entry:
+                return entry
+            for attempt in (0, 1):
+                inst = self.installation_id(org)
+                try:
+                    data, _ = self._call(
+                        "POST", f"/app/installations/{inst}/access_tokens", self.jwt())
+                    break
+                except AppAuthError as e:
+                    if attempt == 0 and "HTTP 404" in str(e):
+                        self._installation_ids.pop(key, None)
+                        continue
+                    raise AppAuthError(f"cannot mint a token for org '{org}': {e}") from None
+            token = (data or {}).get("token")
+            if not token:
+                raise AppAuthError(f"cannot mint a token for org '{org}': "
+                                   "no token in the response")
+            try:
+                expires = self._epoch((data or {}).get("expires_at"))
+            except (TypeError, ValueError):
+                expires = time.time() + 3600
+            entry = (token, expires, (data or {}).get("permissions") or {})
+            self._tokens[key] = entry
+            return entry
+
+    def invalidate(self, org: str) -> None:
+        self._tokens.pop(org.lower(), None)
+
+    @staticmethod
+    def _epoch(value) -> float:
+        from datetime import datetime as _datetime
+
+        return _datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+
+
+def github_api_base(gh_hostname: str | None) -> str:
+    host = (gh_hostname or "github.com").strip().lower()
+    host = host.removeprefix("https://").removeprefix("http://").rstrip("/")
+    if host == "github.com":
+        return "https://api.github.com"
+    if host.endswith(".ghe.com"):
+        return f"https://api.{host}"
+    return f"https://{host}/api/v3"
 
 
 # ---------------------------------------------------------------------------
@@ -1032,7 +1374,7 @@ def list_enterprise_orgs(gh: GhClient, enterprise: str,
     return orgs
 
 
-def resolve_orgs(gh: GhClient, args) -> list[str]:
+def resolve_orgs(gh: GhClient, args, auth: GitHubAppAuth | None = None) -> list[str]:
     """Target orgs, with the same semantics as the bulk enterprise
     integration script:
       --org / --orgs-file          explicit list (union of both)
@@ -1053,6 +1395,26 @@ def resolve_orgs(gh: GhClient, args) -> list[str]:
         raise OrgDiscoveryError("Invalid organization login(s): "
                                 + ", ".join(repr(sanitize(o)) for o in bad[:5]))
     explicit = dedupe_orgs(explicit)
+    if getattr(args, "app_installations", False) and auth is not None:
+        try:
+            installed = sorted((o for o in auth.installed_orgs() if valid_login(o)),
+                               key=str.lower)
+        except AppAuthError as e:
+            raise OrgDiscoveryError(f"Cannot list GitHub App installations: {e}") from None
+        if not explicit:
+            if not installed:
+                raise OrgDiscoveryError("The GitHub App is not installed on any "
+                                        "organization (or every installation is suspended)")
+            return dedupe_orgs(installed)
+        inst_lower = {o.lower(): o for o in installed}
+        missing = [o for o in explicit if o.lower() not in inst_lower]
+        if missing:
+            log.warning("GitHub App not installed (or suspended) on %d listed "
+                        "org(s), skipped: %s", len(missing), ", ".join(missing))
+        kept = [inst_lower[o.lower()] for o in explicit if o.lower() in inst_lower]
+        log.info("Filtered to %d of %d listed orgs with the App installed",
+                 len(kept), len(explicit))
+        return kept
     if not args.enterprise:
         return explicit
     ent_orgs = list_enterprise_orgs(gh, args.enterprise)
@@ -2474,6 +2836,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="Process every org in this GitHub Enterprise Cloud "
                          "enterprise (token needs read:enterprise). With "
                          "--org/--orgs-file, only those orgs are processed.")
+    ap.add_argument("--app-installations", action="store_true",
+                    help="GitHub App mode: process every org the App is "
+                         "installed on. With --org/--orgs-file, only the "
+                         "listed orgs that have it installed.")
+    ap.add_argument("--api-url", default=None, metavar="URL",
+                    help="REST API root for GitHub App token requests "
+                         "(default: from GH_HOST, else https://api.github.com)")
     ap.add_argument("--dry-run", action="store_true",
                     help="Print decisions and generated YAML, change nothing")
     ap.add_argument("--direct-commit", action="store_true",
@@ -2969,8 +3338,13 @@ def print_summary(summary: dict, orgs: list[str], org_errors: list[dict],
 def _validate_args(args) -> str | None:
     """Return an error message for invalid arguments, else None. Runs before
     any gh call, so bad input never reaches the GitHub API."""
-    if not (args.org or args.orgs_file or args.enterprise):
-        return "No target orgs: pass --org, --orgs-file and/or --enterprise"
+    if not (args.org or args.orgs_file or args.enterprise or args.app_installations):
+        return ("No target orgs: pass --org, --orgs-file, --enterprise and/or "
+                "--app-installations")
+    if args.app_installations and args.enterprise:
+        return "--app-installations and --enterprise can't be combined"
+    if args.api_url and not re.match(r"^https?://[^/\s]+", args.api_url):
+        return f"--api-url {args.api_url!r} must be an http(s) URL"
     if args.no_iac and args.iac not in ("always", "off"):
         return f"--no-iac conflicts with --iac {args.iac}"
     if not RUNNER_LABEL_RE.match(args.windows_runner):
@@ -3106,25 +3480,56 @@ def main(argv: list[str] | None = None) -> int:
             log.error("Cannot read --resume-from %s: %s", args.resume_from, e)
             return 2
 
+    try:
+        auth = GitHubAppAuth.from_env(
+            args.api_url or github_api_base(os.environ.get("GH_HOST")),
+            "veracode-scan-scoping")
+    except AppAuthError as e:
+        log.error("GitHub App auth: %s", e)
+        return 2
+
     # Dry runs get a read-only client: any write attempt raises before it
     # is sent, independent of the per-call dry-run checks below.
     gh = GhClient(min_interval=args.min_interval, min_remaining=args.min_remaining,
                   timeout=args.gh_timeout, write_interval=args.write_interval,
                   writes_per_hour=args.max_writes_per_hour,
-                  read_only=args.dry_run)
-    # Authentication is whatever gh resolves: GH_TOKEN, then GITHUB_TOKEN,
-    # then stored `gh auth login` credentials (GH_ENTERPRISE_TOKEN/GH_HOST
-    # for GHES). Checking one env var here gave false assurance when
-    # another token took precedence. One token serves every org, so the
-    # rate limiter and write pacing are shared across the whole run.
-    token_source = ("GH_TOKEN" if os.environ.get("GH_TOKEN") else
-                    "GITHUB_TOKEN" if os.environ.get("GITHUB_TOKEN") else
-                    "gh stored credentials")
-    if not _check_auth(gh, token_source):
-        return 2
+                  read_only=args.dry_run, auth=auth)
+    if auth is not None:
+        if args.enterprise:
+            log.error("--enterprise needs a token with read:enterprise; in GitHub "
+                      "App mode use --app-installations or --org/--orgs-file")
+            return 2
+        if shutil.which("gh") is None:
+            log.error("GitHub CLI 'gh' was not found on PATH")
+            return 2
+        try:
+            app_info = auth.app()
+        except AppAuthError as e:
+            log.error("GitHub App auth: %s", e)
+            return 2
+        auth_report = {"mode": "github_app", "app_id": auth.app_id,
+                       "app_slug": app_info.get("slug"), "api_url": auth.api_base}
+        log.info("Authenticated as GitHub App '%s' (id %s); each org uses its "
+                 "own installation token", sanitize(str(app_info.get("slug") or "")),
+                 auth.app_id)
+    else:
+        if args.app_installations:
+            log.error("--app-installations needs GITHUB_APP_ID and "
+                      "GITHUB_APP_PRIVATE_KEY")
+            return 2
+        # Authentication is whatever gh resolves: GH_TOKEN, then GITHUB_TOKEN,
+        # then stored `gh auth login` credentials (GH_ENTERPRISE_TOKEN/GH_HOST
+        # for GHES). Checking one env var here gave false assurance when
+        # another token took precedence.
+        token_source = ("GH_TOKEN" if os.environ.get("GH_TOKEN") else
+                        "GITHUB_TOKEN" if os.environ.get("GITHUB_TOKEN") else
+                        "gh stored credentials")
+        if not _check_auth(gh, token_source):
+            return 2
+        auth_report = {"mode": "token", "source": token_source}
 
     try:
-        orgs = resolve_orgs(gh, args)
+        orgs = resolve_orgs(gh, args, auth)
     except (OrgDiscoveryError, GhError) as e:
         log.error("%s", e)
         return 2
@@ -3153,6 +3558,7 @@ def main(argv: list[str] | None = None) -> int:
             doc = {"org": orgs[0] if len(orgs) == 1 else None,
                    "orgs": orgs,
                    "generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                   "auth": auth_report,
                    "api_calls": gh.api_calls,
                    "write_calls": gh.write_calls,
                    "interrupted": interrupted,
@@ -3188,14 +3594,24 @@ def main(argv: list[str] | None = None) -> int:
                 time.monotonic() - progress["last_flush"] >= CHECKPOINT_SECONDS:
             flush_reports(final=False)
 
+    hint = ("check the org name and that the GitHub App is installed on it "
+            "with access to its repos" if auth is not None else
+            "check the org name, token scopes repo + read:org, and SAML SSO "
+            "authorization for this org")
+
     def org_failed(org: str, what: str, e: GhError) -> None:
         err = e.stderr.strip()[:300]
-        log.error("[%s] %s, skipping this org (check the org name, token "
-                  "scopes repo + read:org, and SAML SSO authorization for "
-                  "this org): %s", org, what, err)
+        log.error("[%s] %s, skipping this org (%s): %s", org, what, hint, err)
         org_errors.append({"org": org, "error": f"{what}: {err}",
                            "error_category": classify_error(e)})
         summary["failed"].append((org, f"{what}: {err[:150]}"))
+
+    def app_org_failed(org: str, e: AppAuthError) -> None:
+        err = sanitize(str(e))[:300]
+        cat = "app_not_installed" if isinstance(e, AppNotInstalledError) else "app_auth"
+        log.error("[%s] %s; skipping this org", org, err)
+        org_errors.append({"org": org, "error": err, "error_category": cat})
+        summary["failed"].append((org, err[:150]))
 
     # SIGTERM (CI cancellation, `kill`, container stop) is handled like
     # Ctrl-C so the finally block below still writes the reports.
@@ -3210,6 +3626,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         for oidx, org in enumerate(orgs, 1):
             log.info("========== Org %d/%d: %s ==========", oidx, len(orgs), org)
+            gh.use_org(org)
+            if auth is not None:
+                try:
+                    auth.token(org)
+                except AppAuthError as e:
+                    app_org_failed(org, e)
+                    continue
             try:
                 gh.run(["api", f"orgs/{org}", "--jq", ".login"])
             except GhAuthError:

@@ -97,8 +97,35 @@ All safeguards are enabled by default and can be customized with `--config`.
 ## Requirements and authentication
 
 - GitHub CLI (`gh`) installed and available on `PATH`.
-- Python 3.9+; standard library only. No pip dependencies.
-- One authenticated GitHub identity with access to every target organization.
+- Python 3.9+; standard library only with a token. GitHub App mode needs `pip install "PyJWT[crypto]>=2.15.1"`.
+- A GitHub App installed on every target organization, or one token with access to all of them.
+
+### GitHub App (multi-org)
+
+```bash
+export GITHUB_APP_ID=123456
+export GITHUB_APP_PRIVATE_KEY=/path/to/app.private-key.pem
+python3 script.py --app-installations --dry-run --report audit.json
+```
+
+`GITHUB_APP_PRIVATE_KEY` takes a path to the `.pem` file, the PEM text, or the PEM on one line with `\n`. The script checks the App once (`GET /app`), then for each org looks up the installation (`GET /orgs/{org}/installation`) and mints an installation token, cached and renewed 10 minutes before it expires. Every `gh` call for that org gets the token in `GH_TOKEN` and `GH_ENTERPRISE_TOKEN`; `GITHUB_TOKEN` is removed from its environment. No `gh auth login` is needed. A call that names a different org than the one being processed is refused. A rejected token (HTTP 401) is renewed once; a second 401 stops the run.
+
+- `--app-installations` processes every org the App is installed on (not suspended). With `--org` or `--orgs-file`, only the listed orgs that have it installed.
+- Without `--app-installations`, a listed org without the App (or with it suspended) fails alone with `error_category: app_not_installed`; other orgs continue.
+- `--enterprise` is refused in App mode: enterprise discovery needs a token with `read:enterprise`.
+- The token exchange uses `--api-url`, else the API of `GH_HOST` (GHES: `https://HOST/api/v3`, GHE.com: `https://api.SUBDOMAIN.ghe.com`), else `https://api.github.com`.
+- The JSON report records `"auth": {"mode": "github_app", "app_id", "app_slug", "api_url"}`, or `{"mode": "token", "source"}`.
+
+| Repository permission | Access | Used for |
+|---|---|---|
+| Contents | Read and write | Trees, blobs and `veracode.yml`; create and update the scoping branch; commit the override |
+| Pull requests | Read and write | Find, open and close scoping PRs |
+| Workflows | Read and write | Move an existing scoping branch to a default-branch commit that changed workflow files (same reason as the token's `workflow` scope) |
+| Metadata | Read | Required by GitHub for every App |
+
+Install the App on "All repositories", or on the repositories to scope.
+
+### Token
 
 Authentication precedence is `GH_TOKEN`, `GITHUB_TOKEN`, then credentials from `gh auth login`. For GitHub Enterprise Server, use `GH_HOST` / `GH_ENTERPRISE_TOKEN` as applicable. The script reports the selected credential source but never logs the token.
 
@@ -121,6 +148,8 @@ python3 script.py --org my-org --dry-run
 ```
 
 Or authenticate once with `gh auth login` and omit the token variable.
+
+Set neither `GITHUB_APP_ID` nor `GITHUB_APP_PRIVATE_KEY` to use a token; setting only one is an error.
 
 ## Quick start
 
@@ -148,7 +177,7 @@ python3 script.py --org my-org --resume-from run1.json --report run2.json
 
 ## Command-line reference
 
-At least one of `--org`, `--orgs-file`, or `--enterprise` is required. Organization names are case-insensitive and de-duplicated. Organizations are processed sequentially with a shared rate limiter and write budget.
+At least one of `--org`, `--orgs-file`, `--enterprise`, or `--app-installations` is required. Organization names are case-insensitive and de-duplicated. Organizations are processed sequentially with a shared rate limiter and write budget.
 
 ### Scope
 
@@ -157,6 +186,8 @@ At least one of `--org`, `--orgs-file`, or `--enterprise` is required. Organizat
 | `--org ORG [ORG ...]` | — | One or more GitHub organizations. |
 | `--orgs-file FILE` | — | Organization logins, one per line; `#` comments allowed. Combines with `--org`. |
 | `--enterprise SLUG` | — | Discover every organization in a GitHub Enterprise Cloud enterprise. Requires `read:enterprise`. Combined with explicit organizations, processes only listed organizations in that enterprise. |
+| `--app-installations` | off | GitHub App mode: every org the App is installed on. With `--org`/`--orgs-file`, only the listed orgs that have it. |
+| `--api-url URL` | from `GH_HOST` | REST API root for GitHub App token requests. |
 | `--include PATTERN [...]` | `*` | Case-insensitive repository glob patterns to include in every organization. |
 | `--exclude PATTERN [...]` | `veracode` | Repository glob patterns to skip. The central repo is always excluded. |
 | `--central-repo NAME` | `veracode` | Central integration repository; never modified, even with `--force`. Repositories with root `veracode.yml` and `.github/workflows/veracode-*.yml` are also skipped. |
@@ -281,7 +312,7 @@ The report includes organization metadata, timestamps, API/write counts, interru
 - `action`: `write`, `delete`, or `null`.
 - Common outcomes: `no_change`, `already_correct`, `would_write`, `would_delete`, `committed`, `pr_opened` (may include `pr_reused`), `skipped_existing_file`, `pr_declined`, `skipped_central_repo`, `failed_branch_creation`, and `failed` (with `error`).
 - `stale_pr` indicates an outdated open scoping PR was closed, or would be closed in a dry run.
-- `org` is populated only for a single-org run; `orgs` always lists processed organizations. `org_errors` contains organizations that could not be accessed or listed.
+- `org` is populated only for a single-org run; `orgs` always lists processed organizations. `org_errors` contains organizations that could not be accessed or listed (`error_category` `app_not_installed` or `app_auth` in App mode).
 - `--resume-from` carries terminal entries forward with `carried_over: true`. Terminal outcomes include `no_change`, `already_correct`, `committed`, `pr_opened`, `skipped_existing_file`, `pr_declined`, and `skipped_central_repo`.
 
 ### CSV report
