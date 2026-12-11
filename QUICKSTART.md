@@ -128,7 +128,9 @@ python3 script.py --org my-org --resume-from run1.json --report run2.json
 | Target specific repos | `--include 'api-*' 'web-*'` |
 | Skip specific repos | `--exclude 'sandbox-*' 'archive-*'` |
 | Commit directly instead of opening PRs | `--direct-commit` |
-| Use a self-hosted Windows runner | `--windows-runner '[self-hosted, windows]'` |
+| Use a self-hosted Windows runner (one org) | `--runner-map runner-map.json` with `{"my-org": {"windows": "self-hosted, windows"}}` |
+| Use a self-hosted Windows runner (all GitHub-hosted orgs) | `--windows-runner 'self-hosted, windows'` |
+| Rediscover runner groups | `--refresh-runners` |
 | See detailed logs | `-v` |
 | See every option | `--help` |
 
@@ -138,6 +140,7 @@ python3 script.py --org my-org --resume-from run1.json --report run2.json
 
 - **Safe by default.** Default mode opens PRs; nothing is merged automatically.
 - **Your own files are protected.** If a repo already has a hand-written `veracode.yml`, it is skipped (unless you pass `--force`).
+- **Self-hosted runners are respected.** The tool reads your central `veracode.yml` first. If it uses self-hosted runners, the tool never writes a GitHub-hosted label in that org, and a repo's own `runs_on` is never changed. Windows-bound repos with no safe Windows label are listed in the summary so you can add one with `--runner-map`.
 - **Safe to re-run.** Repos already correct are skipped, and existing PRs are reused instead of duplicated.
 - **The central `veracode` repo is always excluded** (`--central-repo NAME` if yours is named differently), and so is any repo that looks like a central integration repo.
 - **Archived repos and forks are skipped** unless you add `--include-archived` or `--include-forks`.
