@@ -1,0 +1,5 @@
+{
+  "example-org-a": {"windows": "win-private-net"},
+  "example-org-b": {"windows": ["self-hosted", "windows", "corp-net"], "standard_hosted_disabled": true},
+  "example-org-c": {"skip_runner": true}
+}

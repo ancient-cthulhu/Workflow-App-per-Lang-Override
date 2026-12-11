@@ -1,0 +1,36 @@
+{
+  "example-org-a": {
+    "central": {
+      "actions_enabled_central": true,
+      "actions_enabled_org": "all",
+      "central_build_runners": {},
+      "central_custom": true,
+      "central_default_runner": "[\"self-hosted\",\"linux\",\"corp-net\"]",
+      "central_error": "",
+      "central_repo": "veracode",
+      "central_sca_build_runner_supported": true,
+      "central_state": "ok",
+      "central_use_custom_workflow": null,
+      "central_windows_supported": true
+    },
+    "central_repo": "veracode",
+    "chosen": "corp-net-win",
+    "epoch": 1796000000.0,
+    "evidence": {
+      "central_repo_runners": [],
+      "group_runners": {
+        "4": [
+          {"id": 101, "labels": [{"name": "self-hosted", "type": "read-only"}, {"name": "Linux", "type": "read-only"}, {"name": "corp-net", "type": "custom"}], "name": "lin-01", "os": "Linux", "status": "online"},
+          {"id": 102, "labels": [{"name": "self-hosted", "type": "read-only"}, {"name": "Windows", "type": "read-only"}, {"name": "corp-net-win", "type": "custom"}], "name": "win-01", "os": "Windows", "status": "online"}
+        ]
+      },
+      "groups_all": [{"id": 1, "name": "Default"}, {"id": 4, "name": "corp-net"}],
+      "groups_visible": [
+        {"allows_public_repositories": false, "default": false, "id": 4, "inherited": false, "name": "corp-net", "restricted_to_workflows": false, "visibility": "selected"}
+      ]
+    },
+    "org": "example-org-a",
+    "reason": "single Windows pool group:corp-net",
+    "timestamp": "2026-12-11T04:00:00Z"
+  }
+}
