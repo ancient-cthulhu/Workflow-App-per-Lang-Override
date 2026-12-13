@@ -829,14 +829,16 @@ class GhClient:
                 raise GhError(["gh"] + args, -1, f"GitHub App: {e}") from None
             self.api_calls += 1
             try:
-                proc = subprocess.run(["gh"] + args, capture_output=True, text=True,
+                proc = subprocess.run(["gh"] + args, capture_output=True,
+                                      encoding="utf-8", errors="replace",
                                       timeout=self.timeout, env=env)
             except subprocess.TimeoutExpired as e:
-                out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+                out = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) \
+                    else (e.stdout or "")
                 raise GhError(["gh"] + args, -1,
                               f"gh timed out after {self.timeout:.0f}s", out)
             if proc.returncode == 0:
-                return proc.stdout
+                return proc.stdout or ""
             stderr = proc.stderr or ""
             auth_failed = bool(self.AUTH_RE.search(stderr.lower()))
             if auth_failed and self.auth is not None and self.org and not renewed:
