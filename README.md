@@ -56,7 +56,7 @@ A manifest from an otherwise unexpected ecosystem is still detected and reported
 
 ### Windows runner selection
 
-The central default is `ubuntu-latest`. When SAST or SCA is enabled and the repository has Windows-only build requirements, the tool sets `runs_on` on the **build job only**:
+When SAST or SCA is enabled and the repository has Windows-only build requirements, the tool can set `runs_on` on the **build job only**:
 
 ```yaml
 actions:
@@ -68,7 +68,59 @@ actions:
       runs_on: windows-latest
 ```
 
-`--runner-scope all` instead sets `default: runs_on`, moving every integration job to Windows. This uses more runner minutes. Set a self-hosted label with `--windows-runner '[self-hosted, windows]'`.
+Only the build jobs move. Check runs, policy/pipeline scans, IaC/secrets and cleanup keep the central `default.runs_on`. `--runner-scope all` writes `default: runs_on` instead, moving every integration job to Windows; it is ignored in orgs whose central runner is self-hosted.
+
+#### Self-hosted runner safety
+
+Veracode jobs run in the central `veracode` repository, so the tool reads that repository once per org before it writes any runner:
+
+- the central `veracode.yml` (`default.runs_on` and `actions.<scan>.build.runs_on`)
+- whether the central SCA workflow supports `build_runs_on` and whether the build workflow has the Windows job
+- Actions state for the org and the central repository
+- runner groups and runners visible to the central repository (only when needed)
+
+Each repository's runner then comes from the first source that applies:
+
+| Order | Source (`runner_source`) | Result |
+|---|---|---|
+| 1 | `repo` | The repository's own `veracode.yml` sets `runs_on`. It is kept exactly as written, including with `--force` and in managed files. |
+| 2 | `custom_workflow` | `use_custom_workflow` is set. No static build runner is written; scan scoping still applies. |
+| 3 | `override_file` | The org's `windows` label from `--runner-map`. |
+| 4 | `discovered` | Central runner is self-hosted: exactly one Windows pool with a unique custom label visible to the central repo. Zero or several pools: nothing is written and the repo is listed for review. |
+| 5 | `tool_default` | Central runner is GitHub-hosted or unset: `--windows-runner` (default `windows-latest`), only if Actions is enabled for the central repo, the org is not marked `standard_hosted_disabled`, and the central repo has the Windows build job. |
+| | `central` / `none` | Not Windows-bound, or no safe choice: no runner is written. |
+
+Guarantees:
+
+- A GitHub-hosted label is never written in an org whose central config uses a self-hosted runner.
+- A repository's existing `runs_on` is never changed or removed. A managed file with a hand-added `runs_on` is rewritten with that block kept, never deleted.
+- The central repository, runner groups, and Actions settings are only read, never changed.
+- On old central workflows without SCA `build_runs_on`, only the static build runner is written and the report says SCA stays on the default runner.
+- If any read fails (403/404, unreadable or unparseable central config), the runner is left alone and the reason is reported. The run continues.
+- On GitHub Enterprise Server every label is treated as self-hosted.
+
+Runner value format: the Workflow App accepts a single label or a comma-separated string. A YAML list (`[self-hosted, windows]` or a block list) or a `group:` mapping makes the app start no scan at all (tested, see [docs/runner-behavior-findings.md](docs/runner-behavior-findings.md)). The tool always writes `runs_on: 'self-hosted, windows'` for several labels, converts list input from `--windows-runner` and `--runner-map`, and flags repositories whose own `veracode.yml` uses a list.
+
+Per-org settings go in a JSON file passed with `--runner-map` (see [examples/runner-map.example.json](examples/runner-map.example.json)):
+
+```json
+{
+  "org-a": {"windows": "win-private-net"},
+  "org-b": {"windows": "self-hosted, windows, corp-net", "standard_hosted_disabled": true},
+  "org-c": {"skip_runner": true}
+}
+```
+
+`standard_hosted_disabled` marks orgs that turned off GitHub-hosted runners (no API exposes this). `skip_runner` writes no runner in that org. Discovery results are cached per org in `--runner-cache` (default `runner-cache.json`, reused for 24 hours, `--refresh-runners` to rediscover); see [examples/runner-cache.example.json](examples/runner-cache.example.json).
+
+Runner discovery is optional. Without its permissions the tool reports `missing:` lines in the runner summary and falls back to the safe behavior above. For a classic PAT add `admin:org` (read only is used). For a GitHub App add:
+
+| Permission | Enables |
+|---|---|
+| Organization "Self-hosted runners": read | Listing runner groups and their runners (discovery) |
+| Organization "Administration": read | Org Actions enablement and the self-hosted runners policy |
+| Repository "Administration": read | Actions enablement of the central repository |
+| Repository "Contents": read on the central repo | Reading the central `veracode.yml` and workflows |
 
 Detection uses these signals:
 
@@ -110,6 +162,7 @@ For a classic PAT, grant:
 | `workflow` | Update workflow files |
 | `read:org` | List repositories and read organization data |
 | `read:enterprise` | `--enterprise` organization discovery only |
+| `admin:org` (optional) | Self-hosted runner discovery and Actions settings (read only) |
 
 For SAML SSO organizations, authorize the token for each organization. Organizations the token cannot access are reported and skipped; other organizations continue.
 
@@ -184,7 +237,11 @@ Empty and disabled repositories are always skipped.
 | `--deep-iac` | off | Inspect ambiguous root YAML/JSON content with `--iac artifacts` (additional API calls). |
 | `--runner {auto,off}` | `auto` | Automatically select Windows for confirmed Windows-bound builds, or disable runner overrides. |
 | `--runner-scope {build,all}` | `build` | Set Windows on SAST/SCA build jobs only, or on every integration job. |
-| `--windows-runner LABEL` | `windows-latest` | Windows runner label; accepts self-hosted labels such as `'[self-hosted, windows]'`. |
+| `--windows-runner LABEL` | `windows-latest` | Windows label for orgs whose central runner is GitHub-hosted. Several labels: `'self-hosted, windows'`. |
+| `--runner-map FILE` | none | Per-org JSON: `windows` label, `standard_hosted_disabled`, `skip_runner`. Always wins over discovery. |
+| `--runner-cache FILE` | `runner-cache.json` | Runner discovery cache, reused for 24 hours. Empty string disables it. |
+| `--refresh-runners` | off | Ignore the cache and rediscover runner groups. |
+| `--prefer-discovered-runner` | off | In GitHub-hosted orgs, use a single discovered self-hosted Windows pool instead of `--windows-runner`. |
 | `--deep-dotnet` | off | Inspect project files in every repository containing `.csproj`, `.vbproj`, or `.fsproj` (additional API calls). |
 | `--max-project-files N` | `5` | Maximum project files inspected per repository. |
 | `--platform-analysis {true,false}` | unset | Set `analysis_on_platform` for SAST-relevant repositories. Unchanged unless specified. |
@@ -275,7 +332,7 @@ Every run ends with counts for organizations, scoped repositories, unchanged/alr
 
 ### JSON report
 
-The report includes organization metadata, timestamps, API/write counts, interruption state, organization errors, and a `repos` array. Each repository entry includes its default branch, languages, tree-truncation status, scan decisions/reasons/evidence, runner scope, existing-file state, action, and outcome.
+The report includes organization metadata, timestamps, API/write counts, interruption state, organization errors, and a `repos` array. Each repository entry includes its default branch, languages, tree-truncation status, scan decisions/reasons/evidence, runner scope, existing-file state, action, outcome, and runner source/reason. A top-level `runner_summary` holds each org's central runner config, workflow support flags, Actions state, missing permissions, and discovery evidence. Dry runs print the same summary.
 
 - `existing_file`: `managed`, `unmanaged`, or `null`.
 - `action`: `write`, `delete`, or `null`.
@@ -286,7 +343,7 @@ The report includes organization metadata, timestamps, API/write counts, interru
 
 ### CSV report
 
-One row per repository with outcome, action, scan decisions/reasons, runner, languages, PR URL, and error. Columns are: `org`, `repo`, `default_branch`, `tree_truncated`, `outcome`, `action`, `existing_file`, `override_written`, `sast`, `sast_reason`, `sca`, `sca_reason`, `iac`, `iac_reason`, `runner`, `runner_reason`, `languages`, `pr_url`, `error`, `carried_over`. The UTF-8 BOM supports Excel. Formula-leading values are escaped to prevent repository-controlled text from being interpreted as spreadsheet formulas.
+One row per repository with outcome, action, scan decisions/reasons, runner, languages, PR URL, and error. Columns are: `org`, `repo`, `default_branch`, `tree_truncated`, `outcome`, `action`, `existing_file`, `override_written`, `sast`, `sast_reason`, `sca`, `sca_reason`, `iac`, `iac_reason`, `runner`, `runner_reason`, `languages`, `pr_url`, `error`, `carried_over`, `central_default_runner`, `central_build_runner`, `repo_runner`, `runner_source`, `runner_decision_reason`, `central_sca_build_runner_supported`, `central_windows_supported`, `actions_enabled_central`. The UTF-8 BOM supports Excel. Formula-leading values are escaped to prevent repository-controlled text from being interpreted as spreadsheet formulas.
 
 ### Exit codes
 
