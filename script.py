@@ -738,14 +738,16 @@ class GhClient:
             self._throttle()
         self.api_calls += 1
         try:
-            proc = subprocess.run(["gh"] + args, capture_output=True, text=True,
+            proc = subprocess.run(["gh"] + args, capture_output=True,
+                                  encoding="utf-8", errors="replace",
                                   timeout=self.timeout)
         except subprocess.TimeoutExpired as e:
-            out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+            out = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) \
+                else (e.stdout or "")
             raise GhError(["gh"] + args, -1,
                           f"gh timed out after {self.timeout:.0f}s", out)
         if proc.returncode == 0:
-            return proc.stdout
+            return proc.stdout or ""
         stderr = proc.stderr or ""
         cls = GhAuthError if self.AUTH_RE.search(stderr.lower()) else GhError
         raise cls(["gh"] + args, proc.returncode, stderr, proc.stdout or "")
