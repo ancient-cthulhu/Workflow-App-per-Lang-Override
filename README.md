@@ -25,23 +25,25 @@ Repositories where every scan is relevant need no override. Generated files cont
 
 ### SAST
 
-SAST stays enabled for languages the integration can package for Pipeline Scan: .NET, Java, JavaScript/TypeScript, Kotlin, Python, Go, Ruby, Scala, PHP, Apex, ColdFusion, Groovy, and C/C++ when a build system is present.
+SAST stays enabled for languages the integration can build and scan: .NET, Java, JavaScript/TypeScript, Kotlin, Python, Go, Ruby, Scala, PHP, Apex, ColdFusion, Groovy, Perl, VB6, Dart (Flutter apps with an Android target), and C/C++ when a build system is present. The list follows the integration template's own dispatch types (`veracode-code-analysis.yml`) as well as Veracode's language pages.
 
-- **No Pipeline Scan support:** Perl, PL/SQL, T-SQL, Classic ASP, RPG, VB6, and Dart disable SAST.
-- **Supported by Pipeline Scan but disabled by the integration build:** COBOL (`SAST_PIPELINE_NOT_AUTOPACKAGED`), Swift, and Objective-C (`SAST_NO_SUPPORTED_RUNNER`). The integration packages with `--skip-packagers sql,cobol`, so COBOL produces no upload artifact. Swift/Objective-C require Xcode on macOS, while the integration provides Linux and Windows jobs. `SAST_COMPILED_ONLY` is available for organization-specific rules and is empty by default.
+- **No integration build:** Classic ASP and RPG disable SAST.
+- **Disabled by the integration's pipeline build:** COBOL, T-SQL and PL/SQL (`SAST_PIPELINE_NOT_AUTOPACKAGED`; the pipeline build runs `--skip-packagers sql,cobol`, so these produce no artifact), Swift and Objective-C (`SAST_NO_SUPPORTED_RUNNER`; packaging needs Xcode on macOS and the integration builds on Linux and Windows only). `SAST_COMPILED_ONLY` is available for organization-specific rules and is empty by default.
 - **C/C++** requires build evidence such as `Makefile`, `CMakeLists.txt`, `meson.build`, `build.ninja`, `configure`, `SConstruct`, `.vcxproj`, `.mk`, or `.bb`.
+- **Dart** requires an `AndroidManifest.xml`: the integration's Dart build runs `flutter build apk`, so a pure Dart package or a Flutter app without an Android target has nothing to scan.
+- **Documentation conflicts, left enabled on purpose:** Veracode's integration table lists PHP SAST as "No", and the Pipeline Scan list omits Perl and VB6, but the integration template builds all three (PHP has its own build workflow; Perl and VB6 autopackaging arrived in integration v2.0.0). Move any of them to a disable tier with one `--config` line if an org finds they fail.
 
 Tree truncation fails open: it never disables a scan based on incomplete evidence. Configure language tiers with `--config`; tier entries take precedence over `SAST_LANGUAGES`.
 
 ### SCA
 
-SCA is enabled when a manifest or lockfile from an integration-supported ecosystem is found: .NET, Go, Java/Kotlin/Scala, JavaScript/TypeScript, PHP, or Python. The manifest determines the ecosystem, not Linguist's language label. For example, `requirements.txt` enables SCA in a notebook repository.
+SCA is enabled when a manifest or lockfile from a supported ecosystem is found: .NET, Go, Java/Kotlin/Scala, JavaScript/TypeScript, PHP, Python, or Ruby (Bundler). Ruby is outside the integration's SCA table, but integration v2.2.6 runs the SCA workflow for such languages on a best-effort basis and the SCA agent supports Bundler fully. The manifest determines the ecosystem, not Linguist's language label. For example, `requirements.txt` enables SCA in a notebook repository.
 
 Detection includes standard lockfiles, Gradle catalogs, .NET central package management, `requirements*.txt`, `.sbt` files, and vendored `.jar`/`.dll` hash scanning.
 
 The following files are reported but do **not** enable SCA by themselves because the agent may fail with `no build system found`:
 
-- **Unsupported ecosystems:** `Gemfile`, `Podfile`, `Makefile`.
+- **Unsupported ecosystems:** `Podfile` (needs `pod`/Xcode on the runner), `Makefile` (needs a full native build), and ecosystems the agent doesn't support at all (Cargo, Swift Package Manager, Carthage, Mix, pub, Conan, vcpkg, Bun).
 - **Supporting files:** `global.json`, `Directory.Build.props`, `Directory.Packages.props`, `gradlew`, `mvnw`, `libs.versions.toml`, `setup.cfg`, `pnpm-workspace.yaml`, `go.work.sum`, `.sln`.
 - **Wrapper binaries:** `gradle-wrapper.jar`, `maven-wrapper.jar`.
 
@@ -318,9 +320,9 @@ Example:
   "+TOOLING_CONFIG_BASENAMES": ["storybook.config.js"],
   "+SAST_COMPILED_ONLY": ["Kotlin"],
   "-SAST_NO_SUPPORTED_RUNNER": ["Swift"],
-  "+SCA_LANGUAGES": ["Ruby"],
+  "+SCA_LANGUAGES": ["Objective-C"],
   "+SCA_ECOSYSTEM_MAP": {
-    "ruby": {"languages": ["Ruby"], "names": ["gemfile", "gemfile.lock"]}
+    "cocoapods": {"languages": ["Objective-C"], "names": ["podfile", "podfile.lock"]}
   }
 }
 ```

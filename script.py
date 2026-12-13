@@ -49,18 +49,24 @@ log = logging.getLogger("veracode-provision")
 
 # ---------------------------------------------------------------------------
 # Detection matrices
-# Verified against the Veracode GitHub Workflow Integration docs (2026-07,
-# re-checked 2026-11; integration page last updated 2026-10-22):
+# Verified 2026-12-12 against the Veracode docs and the integration template
+# (veracode/github-actions-integration @ 22504dd, 2026-12-10):
 # https://docs.veracode.com/r/GitHub_Workflow_Integration_for_Repo_Scanning
-# Pipeline Scan languages (page updated 2026-03-25):
 # https://docs.veracode.com/r/Pipeline_Scan_Supported_Languages
-# and SCA agent support matrix:
 # https://docs.veracode.com/r/Agent_Based_Scans
+# https://docs.veracode.com/r/About_auto_packaging
+# https://docs.veracode.com/updates/r/Integration_updates_SCM_and_ticketing
+# The template's veracode-code-analysis.yml is the ground truth for SAST: it
+# accepts dispatches for .NET, Go, Java, Scala, PHP, Dart, Ruby, Apex, Perl,
+# VB6, T-SQL, PL/SQL and generic source code.
 # Known documentation conflicts (left fail-open on purpose, see README):
-#   - the integration's language table lists PHP with SAST "No";
-#   - the autopackaging page lists the GitHub integration autopackager as
-#     Java, JavaScript, Python, Go, Scala, Kotlin, React Native and Android
-#     only, while the integration table marks .NET and Ruby SAST "Yes".
+#   - the integration's language table lists PHP with SAST "No", but the
+#     template has a dedicated PHP build (veracode-build-php.yml);
+#   - Perl and VB6 are missing from the Pipeline Scan list, but integration
+#     v2.0.0 added autopackaging for them and the template dispatches
+#     perl-/vb6-pipeline-scan to the default build;
+#   - the autopackaging page still lists the GitHub autopackager as Java,
+#     JavaScript, Python, Go, Scala, Kotlin, React Native and Android only.
 #   Moving a language to a disable tier is one --config line when an org
 #   confirms the integration cannot build it.
 # All of these can be overridden with --config (JSON with the same key names)
@@ -72,15 +78,17 @@ DEFAULT_MATRICES: dict = {
     # supported languages", 2026-03-25): .NET (incl. Xamarin/MAUI), Android,
     # Apex, Apple Platforms, C, C++, COBOL, ColdFusion, Cordova, Groovy, Go,
     # Ionic, Java, JavaScript/TypeScript, Kotlin, PhoneGap, PHP, Python,
-    # React Native, Ruby on Rails, Scala, Titanium.
+    # React Native, Ruby on Rails, Scala, Titanium; plus the languages the
+    # integration builds itself: Perl and VB6 (v2.0.0 autopackaging) and
+    # Dart/Flutter (veracode-build-dart.yml runs "flutter build apk", so it
+    # needs an Android app, see SAST_BUILD_EVIDENCE).
     # Deliberately NOT gated on current autopackager/integration support:
     # the autopackager gains languages over time, and a repo in a supported
     # language should not be silently opted out based on today's packager.
-    # NOT included: Perl, PL/SQL, T-SQL, Classic ASP, RPG, VB6, Dart - those
-    # are platform Static Analysis (Upload and Scan) only, not pipeline.
-    # Also NOT included, see the disable tiers below: COBOL, Swift,
-    # Objective-C. They are Pipeline Scan languages, but the integration's
-    # own build cannot produce an artifact for them.
+    # NOT included: Classic ASP, RPG (no integration build).
+    # Also NOT included, see the disable tiers below: COBOL, T-SQL, PL/SQL,
+    # Swift, Objective-C. The integration's pipeline build cannot produce
+    # an artifact for them.
     "SAST_LANGUAGES": [
         "C#", "F#", "Visual Basic .NET", "ASP.NET",
         "Go",
@@ -94,6 +102,8 @@ DEFAULT_MATRICES: dict = {
         "Apex",
         "ColdFusion",
         "C", "C++",
+        "Perl", "Visual Basic 6.0",
+        "Dart",
     ],
     # Disable tiers. A language listed here does not enable SAST, and the
     # tier name plus its explanation is recorded in the file header, PR
@@ -103,28 +113,39 @@ DEFAULT_MATRICES: dict = {
     #     skips the packager. Verified in veracode/github-actions-integration
     #     (veracode-default-build.yml): pipeline builds run
     #     "veracode package ... --skip-packagers sql,cobol" and the upload
-    #     step uses if-no-files-found: error, so a COBOL-only repo fails.
+    #     step uses if-no-files-found: error, so a COBOL-only or SQL-only
+    #     (T-SQL, PL/SQL) repo fails. Policy scans do package them.
     #   SAST_NO_SUPPORTED_RUNNER - packaging needs a build host the
     #     integration does not provide. Apple packaging requires Xcode
     #     (macOS); the integration's build has Linux and Windows jobs only.
     #   SAST_COMPILED_ONLY - need preprocessed/compiled artifacts.
-    "SAST_PIPELINE_NOT_AUTOPACKAGED": ["COBOL"],
+    "SAST_PIPELINE_NOT_AUTOPACKAGED": ["COBOL", "TSQL", "PLSQL"],
     "SAST_NO_SUPPORTED_RUNNER": ["Swift", "Objective-C"],
     "SAST_COMPILED_ONLY": [],
     # Languages that only count toward SAST when a build system is present.
     # C/C++ autopackaging needs make/ninja/bitbake and a successful compile
     # (MSVC projects are handled by the Windows runner). Headers or a few
     # sources without any build definition have nothing to build and the
-    # pipeline scan fails. Truncated trees fail open.
+    # pipeline scan fails. Dart counts only for Flutter apps with an Android
+    # target: the integration's Dart build is "flutter build apk". Its
+    # evidence sits in android/, a framework folder the other gates skip, so
+    # it sets framework_dirs. Truncated trees fail open.
     "SAST_BUILD_EVIDENCE": {
         "C": {"names": ["makefile", "gnumakefile", "cmakelists.txt",
                         "meson.build", "build.ninja", "configure.ac",
                         "configure", "sconstruct"],
-              "suffixes": [".vcxproj", ".vcproj", ".mk", ".bb"]},
+              "suffixes": [".vcxproj", ".vcproj", ".mk", ".bb"],
+              "framework_dirs": False,
+              "describe": "Makefile/CMake/Meson/Ninja/vcxproj"},
         "C++": {"names": ["makefile", "gnumakefile", "cmakelists.txt",
                           "meson.build", "build.ninja", "configure.ac",
                           "configure", "sconstruct"],
-                "suffixes": [".vcxproj", ".vcproj", ".mk", ".bb"]},
+                "suffixes": [".vcxproj", ".vcproj", ".mk", ".bb"],
+                "framework_dirs": False,
+                "describe": "Makefile/CMake/Meson/Ninja/vcxproj"},
+        "Dart": {"names": ["androidmanifest.xml"], "suffixes": [],
+                 "framework_dirs": True,
+                 "describe": "Flutter app with an Android target"},
     },
     # Linguist reports some languages under their own names rather than the
     # group name (TSX, Objective-C++, ColdFusion CFC, Java Server Pages).
@@ -151,7 +172,10 @@ DEFAULT_MATRICES: dict = {
         ".scala": "Scala",
         ".php": "PHP",
         ".dart": "Dart",
-        ".pl": "Perl", ".pm": "Perl",
+        ".pl": "Perl", ".pm": "Perl", ".cgi": "Perl",
+        ".vbp": "Visual Basic 6.0", ".frm": "Visual Basic 6.0",
+        ".ctl": "Visual Basic 6.0", ".bas": "Visual Basic 6.0",
+        ".pls": "PLSQL", ".pck": "PLSQL", ".pkb": "PLSQL", ".pks": "PLSQL",
         ".cfm": "ColdFusion", ".cfc": "ColdFusion",
         ".cls": "Apex", ".trigger": "Apex",
         ".c": "C", ".cpp": "C++", ".cc": "C++", ".cxx": "C++",
@@ -161,11 +185,13 @@ DEFAULT_MATRICES: dict = {
         ".rs": "Rust", ".ex": "Elixir", ".exs": "Elixir",
     },
     # Ecosystems in the SCA column of the integration's language support
-    # table: .NET, Go, Java, JavaScript, Kotlin, PHP, Python, Scala,
-    # TypeScript. Ruby, Android, React Native have NO SCA support in the
-    # integration (React Native repos still match via JavaScript). The SCA
-    # agent itself supports more (Ruby Bundler, CocoaPods, C/C++ Make);
-    # add those via --config if you run the agent outside the integration.
+    # table (.NET, Go, Java, JavaScript, Kotlin, PHP, Python, Scala,
+    # TypeScript) plus Ruby: integration v2.2.6 runs the SCA workflow for
+    # languages outside that table on a best-effort basis, and the agent
+    # supports Bundler at every scan level. React Native repos match via
+    # JavaScript. CocoaPods and C/C++ Make stay off: the integration's SCA
+    # job runs a full agent scan, which needs pod/Xcode or a full native
+    # build that the default runner image does not provide.
     "SCA_LANGUAGES": [
         "C#", "F#", "Visual Basic .NET", "ASP.NET",
         "Go",
@@ -175,13 +201,14 @@ DEFAULT_MATRICES: dict = {
         "PHP",
         "Python",
         "Scala",
+        "Ruby",
     ],
     # Manifests / lockfiles the SCA agent can resolve, per package manager rows
     # in the agent support table. Exact lowercase basenames. These are all
     # DETECTED and reported, but only manifests belonging to a group in
     # SCA_ECOSYSTEM_MAP whose languages are in SCA_LANGUAGES ENABLE SCA.
-    # Gemfile, Podfile and Makefile are listed so the report can say "found
-    # but not integration-supported"; they never enable SCA on their own.
+    # Podfile and Makefile are listed so the report can say "found but not
+    # integration-supported"; they never enable SCA on their own.
     "SCA_MANIFEST_NAMES": [
         # Java/Kotlin/Scala: Maven, Gradle, Ant/Ivy, SBT (+ wrappers, catalogs)
         "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle",
@@ -204,7 +231,7 @@ DEFAULT_MATRICES: dict = {
         # PHP: Composer
         "composer.json", "composer.lock",
         # Ruby: Bundler
-        "gemfile", "gemfile.lock", "gems.rb",
+        "gemfile", "gemfile.lock", "gems.rb", "gems.locked",
         # .NET: NuGet (+ central package management)
         "packages.config", "project.json", "directory.build.props",
         "directory.packages.props", "global.json",
@@ -285,6 +312,11 @@ DEFAULT_MATRICES: dict = {
         "php": {
             "languages": ["PHP"],
             "names": ["composer.json", "composer.lock"],
+            "suffixes": [],
+        },
+        "ruby": {
+            "languages": ["Ruby"],
+            "names": ["gemfile", "gemfile.lock", "gems.rb", "gems.locked"],
             "suffixes": [],
         },
         "dotnet": {
@@ -1915,6 +1947,12 @@ class Matrices:
             lang: ({n.lower() for n in spec.get("names", [])},
                    tuple(s.lower() for s in spec.get("suffixes", [])))
             for lang, spec in m["SAST_BUILD_EVIDENCE"].items()}
+        self.sast_build_evidence_framework = {
+            lang for lang, spec in m["SAST_BUILD_EVIDENCE"].items()
+            if spec.get("framework_dirs")}
+        self.sast_build_evidence_describe = {
+            lang: str(spec.get("describe") or "Makefile/CMake/Meson/Ninja/vcxproj")
+            for lang, spec in m["SAST_BUILD_EVIDENCE"].items()}
         self.language_aliases = dict(m["LANGUAGE_ALIASES"])
         self.sca_languages = set(m["SCA_LANGUAGES"])
         self.code_extensions = {k.lower(): v for k, v in m["CODE_EXTENSIONS"].items()}
@@ -2185,12 +2223,14 @@ def decide(info: RepoInfo, mx: Matrices,
     # vendored included, so the gate itself fails open.
     evidence_bases = {p.lower().rsplit("/", 1)[-1] for p in info.paths
                       if not (fw_dirs and p.lower().startswith(fw_dirs))}
+    all_bases = {p.lower().rsplit("/", 1)[-1] for p in info.paths}
     no_build = set()
     if not info.tree_truncated:
         for lang, (names, suffixes) in mx.sast_build_evidence.items():
+            bases = all_bases if lang in mx.sast_build_evidence_framework else evidence_bases
             if lang in sast_langs and not any(
                     b in names or (suffixes and b.endswith(suffixes))
-                    for b in evidence_bases):
+                    for b in bases):
                 no_build.add(lang)
     sast_langs -= no_build
     sast = bool(sast_langs)
@@ -2295,9 +2335,9 @@ def decide(info: RepoInfo, mx: Matrices,
     else:
         parts = [f"{tier} {ls} ({SAST_TIER_EXPLANATIONS.get(tier, '')})"
                  for tier, ls in tier_hits]
-        if no_build:
-            parts.append(f"{sorted(no_build)} without a build system "
-                         f"(Makefile/CMake/Meson/Ninja/vcxproj)")
+        for lang in sorted(no_build):
+            parts.append(f"['{lang}'] without a build system "
+                         f"({mx.sast_build_evidence_describe.get(lang, 'build files')})")
         if parts:
             sast_reason = "disabled: " + "; ".join(parts)
         else:
